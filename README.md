@@ -1,3 +1,17 @@
+## ACE-Music-Studio Extension (`SpecEncoder-4096` • `SpecRefiner-4096` • `SemanticTokenizer-25Hz`)
+
+> **Local Community Derivative Notice:** This repository is a local, open-source derivative built for the community-licensed weights of **[ACE Music](https://acemusic.ai)** (`ACE Music v1 Flash`). It runs offline on local hardware — **this is not the hosted `acemusic.ai` cloud service**, and it is **not affiliated with, sponsored by, or endorsed by TimeDomain, Inc.**
+>
+> *ACE Music v1 Flash is licensed under the ACE Music v1 Flash Community License Agreement, Copyright © 2026 TimeDomain, Inc. All Rights Reserved.*
+
+- **Full Studio Documentation, CLI, Architecture & 16 Audio Demos:** **[`STUDIO_README.md`](STUDIO_README.md)**
+- **Checkpoints & Inline Audio Card:** [`huggingface.co/Luni/ACE-Music-V1-Flash-Studio`](https://huggingface.co/Luni/ACE-Music-V1-Flash-Studio)
+- **Synchronized A/B Browser Player:** [`huggingface.co/spaces/Luni/ACE-Music-Studio`](https://huggingface.co/spaces/Luni/ACE-Music-Studio)
+- **ComfyUI Custom Nodes:** [`github.com/LumiWasTaken/ComfyUI-ACE-Music-V1-Flash-Studio`](https://github.com/LumiWasTaken/ComfyUI-ACE-Music-V1-Flash-Studio)
+- **Setup:** `pip install -e ".[pytorch,studio]"` then `python -m acemusic.studio.cli download` and `python -m acemusic.studio.cli doctor --strict-load`
+
+---
+
 <p align="center"><img src="docs/images/flash-logo.jpg" alt="ACE Music v1 Flash" width="160"></p>
 <h1 align="center">ACE Music V1 Flash</h1>
 <h3 align="center">Loop Is All You Need for SOTA Music Generation</h3>
