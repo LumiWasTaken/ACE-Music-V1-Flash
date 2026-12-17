@@ -36,7 +36,7 @@ import torch
 from . import golden_ear as ges_mod
 from . import tokenizer_32k as tok_mod
 from .audio_gates import compute_si_sdr_np
-from .paths import models_root, outputs_root, studio_models_dir
+from .paths import models_root, outputs_root, resolve_lm_dir, studio_models_dir
 from .refiner.gpu_lease import GPULease
 from .restore import restore_file
 from .voicebank_v2 import MAJOR_KEY_NAMES, MINOR_KEY_NAMES, VoiceBankV2, decode_audio_48k_stereo, estimate_f0_and_hnr
@@ -75,14 +75,21 @@ SUBCOMMANDS = (
 # ---------------------------------------------------------------------------
 
 
+TOKENIZER_BACKBONE_REPOS = (
+    ("OpenMuQ/MuQ-large-msd-iter", "0d5ab2c324a0d546fb4b120e12d60292cd1a28fc"),
+    ("openai/whisper-large-v3", "06f233fe06e710322aca913c1bc4249a0d71fce1"),
+)
+
+
 def download_studio_models(
     repo_id: str = STUDIO_HF_REPO,
     revision: str | None = None,
     with_rvc_base: bool = False,
+    with_tokenizer_backbones: bool = True,
 ) -> dict[str, Any]:
-    """Download published Studio weights & configs from Hugging Face into `studio_models_dir()`."""
+    """Download published Studio weights, configs, and tokenizer backbones from Hugging Face."""
     import shutil
-    from huggingface_hub import hf_hub_download
+    from huggingface_hub import hf_hub_download, snapshot_download
 
     dst_dir = studio_models_dir()
     dst_dir.mkdir(parents=True, exist_ok=True)
@@ -93,6 +100,14 @@ def download_studio_models(
         if cached.resolve() != out_p.resolve():
             shutil.copy2(cached, out_p)
         downloaded.append(str(out_p))
+
+    backbones_info: dict[str, str] = {}
+    if with_tokenizer_backbones:
+        from .semantic_inverter_v2 import HF_HUB_CACHE_ROOT
+
+        for b_repo, b_rev in TOKENIZER_BACKBONE_REPOS:
+            snap_p = snapshot_download(repo_id=b_repo, revision=b_rev, cache_dir=str(HF_HUB_CACHE_ROOT))
+            backbones_info[b_repo] = str(snap_p)
 
     rvc_base_info: dict[str, str] | None = None
     if with_rvc_base:
@@ -105,6 +120,7 @@ def download_studio_models(
         "revision": revision or "main",
         "studio_models_dir": str(dst_dir),
         "downloaded_files": downloaded,
+        "tokenizer_backbones": backbones_info or None,
         "rvc_base_models": rvc_base_info,
     }
 
@@ -149,6 +165,20 @@ def doctor_studio_environment(strict_load: bool = False) -> dict[str, Any]:
         else None
     )
 
+    lm_dir = resolve_lm_dir(m_root)
+    from .semantic_inverter_v2 import DEFAULT_MUQ_REPO, DEFAULT_WHISPER_REPO, HF_HUB_CACHE_ROOT
+
+    def _hf_cached(repo_id: str) -> str | None:
+        snaps = HF_HUB_CACHE_ROOT / f"models--{repo_id.replace('/', '--')}" / "snapshots"
+        if snaps.is_dir():
+            dirs = sorted(d for d in snaps.iterdir() if d.is_dir())
+            if dirs:
+                return str(dirs[-1])
+        return None
+
+    muq_snap = _hf_cached(DEFAULT_MUQ_REPO)
+    whisper_snap = _hf_cached(DEFAULT_WHISPER_REPO)
+
     components: dict[str, Any] = {
         "spec_encoder_4096": {"present": enc_p is not None, "path": str(enc_p) if enc_p else None},
         "spec_refiner_4096": {
@@ -159,9 +189,12 @@ def doctor_studio_environment(strict_load: bool = False) -> dict[str, Any]:
             "present": tok_p is not None and tok_cfg_p is not None,
             "path": str(tok_p) if tok_p else None,
             "config": str(tok_cfg_p) if tok_cfg_p else None,
+            "muq_backbone_present": muq_snap is not None,
+            "whisper_backbone_present": whisper_snap is not None,
         },
         "upstream_flash_base": {
-            "lm_present": (m_root / "lm" / "config.json").is_file(),
+            "lm_present": lm_dir is not None,
+            "lm_path": str(lm_dir) if lm_dir is not None else None,
             "dit_present": (m_root / "dit" / "config.json").is_file(),
             "decoder_present": (m_root / "decoder" / "config.json").is_file(),
         },
@@ -181,10 +214,12 @@ def doctor_studio_environment(strict_load: bool = False) -> dict[str, Any]:
         if tok_p is not None and tok_cfg_p is not None:
             from .semantic_inverter_v2 import AceSemanticTokenizerV2
 
-            m_tok = AceSemanticTokenizerV2.from_export(tok_p, device="cpu", use_stub_backbones=True)
+            has_real_backbones = (muq_snap is not None) and (whisper_snap is not None)
+            m_tok = AceSemanticTokenizerV2.from_export(tok_p, device="cpu", use_stub_backbones=not has_real_backbones)
             components["semantic_tokenizer_25hz"]["strict_loaded_params"] = sum(p.numel() for p in m_tok.parameters()) + sum(
                 b.numel() for b in m_tok.buffers()
             )
+            components["semantic_tokenizer_25hz"]["real_backbones_loaded"] = has_real_backbones
 
     all_studio_ok = all(components[k]["present"] for k in ("spec_encoder_4096", "spec_refiner_4096", "semantic_tokenizer_25hz"))
     return {
@@ -414,11 +449,12 @@ def fireflow_midpoint_invert(
     velocity_src_fn: Callable[[torch.Tensor, float], torch.Tensor],
     z_src: torch.Tensor,
     steps: int = 8,
-    t_max: float = 0.85,
+    t_max: float = 0.72,
 ) -> torch.Tensor:
-    """8-step FireFlow second-order midpoint ODE inversion `t: 0 -> t_max` for exact structure seed locking."""
+    """8-step FireFlow second-order midpoint ODE inversion `t: 0 -> t_max`, returning implied noise `eps`."""
+    t_end = max(float(t_max), 1e-4)
     z = z_src.float().clone()
-    dt = float(t_max) / float(max(1, steps))
+    dt = t_end / float(max(1, steps))
     for k in range(steps):
         t0 = k * dt
         t_mid = t0 + 0.5 * dt
@@ -426,7 +462,8 @@ def fireflow_midpoint_invert(
         z_mid = z + 0.5 * dt * v0
         v_mid = velocity_src_fn(z_mid, t_mid).float()
         z = z + dt * v_mid
-    return z
+    # Convert terminal state z_{t_max} = (1 - t_max) * z_0 + t_max * eps into exact implied noise eps
+    return (z - (1.0 - t_end) * z_src.float()) / t_end
 
 
 @torch.inference_mode()
@@ -849,6 +886,7 @@ def understand_audio_file(
             lm_result = {"backend_note": f"{type(exc).__name__}: {exc}"}
 
     whisper_lyrics = ""
+    whisper_error: str | None = None
     if not lm_result.get("lyrics") and not tag_lyrics and v_ratio >= 0.12 and str(device) != "cpu":
         try:
             import whisper
@@ -860,7 +898,11 @@ def understand_audio_file(
                 w_out = w_mod.transcribe(mono16, fp16=(str(device) != "cpu"), beam_size=1, condition_on_previous_text=False)
                 whisper_lyrics = (w_out.get("text") or "").strip()
                 del w_mod
-        except Exception:
+        except Exception as exc:
+            import warnings
+
+            whisper_error = f"{type(exc).__name__}: {exc}"
+            warnings.warn(f"Whisper lyric fallback failed during understand: {whisper_error}", RuntimeWarning, stacklevel=2)
             whisper_lyrics = ""
 
     bpm = int(lm_result.get("bpm") or dsp_meta["bpm"])
@@ -892,6 +934,7 @@ def understand_audio_file(
         "median_f0_hz": round(float(np.median(f0_arr)), 2) if len(f0_arr) else 0.0,
         "voiced_hnr_db": round(hnr_db, 2),
         "tokenizer_backend": tok_backend,
+        "whisper_error": whisper_error,
     }
     if out_dir is not None:
         od = Path(out_dir).expanduser().resolve()
@@ -1293,8 +1336,9 @@ def run_generate_workflow(args: argparse.Namespace) -> dict[str, Any]:
         shutil.copy2(winner_path, raw_save)
 
         stage_input = raw_save
-        if (not effective_instrumental) and v_prof is not None and voice_mode in ("svc_3stem", "hybrid") and use_cuda:
-            # ACE already generated in `keyscale` -> default to `auto_octave` (0st untouched drums/bass!) unless user explicitly asked otherwise
+        if (not effective_instrumental) and v_prof is not None and voice_mode in ("svc_3stem", "hybrid"):
+            if not use_cuda:
+                raise RuntimeError("Voice conversion (`--voice`) requires a CUDA GPU.")
             req_pm = str(getattr(args, "pitch_mode", "auto_comfort") or "auto_comfort")
             eff_pm = "auto_octave" if (is_rap_intent or (keyscale and req_pm == "auto_comfort")) else req_pm
             svc_out, svc_meta = _run_svc_3stem_cover(
@@ -1304,6 +1348,8 @@ def run_generate_workflow(args: argparse.Namespace) -> dict[str, Any]:
                 semitone_shift=int(getattr(args, "semitone_shift", 0)),
                 pitch_mode=eff_pm,
                 svc_variant=str(getattr(args, "svc_variant", "auto") or "auto"),
+                harmony_mode=str(getattr(args, "harmony_mode", "auto") or "auto"),
+                lead_gain_db=float(getattr(args, "lead_gain_db", 0.0)),
                 delivery_style=delivery_style,
                 skip_mastering=True,
             )
@@ -1538,30 +1584,38 @@ def run_cover_workflow(args: argparse.Namespace) -> dict[str, Any]:
         wav_trim = wav_src[:, :n_samp]
 
         if mode == "faithful" and v_prof is not None and voice_mode == "svc_3stem" and use_cuda and (args.prompt in ("", "High-fidelity studio cover", "High-fidelity studio vocal cover")):
-            svc_out, svc_meta = _run_svc_3stem_cover(src_path, v_prof, out_dir, semitone_shift=semitone_shift, svc_variant=svc_variant)
-            if svc_out is not None:
-                wav_svc = decode_audio_48k_stereo(svc_out)
-                wav_out = ref_mod.refine_waveform(torch.from_numpy(wav_svc).to(dev)).cpu().numpy() if ref_mod is not None else wav_svc
-            else:
-                wav_out = wav_src
+            svc_out, svc_meta = _run_svc_3stem_cover(
+                src_path,
+                v_prof,
+                out_dir,
+                semitone_shift=semitone_shift,
+                svc_variant=svc_variant,
+                harmony_mode=str(getattr(args, "harmony_mode", "auto") or "auto"),
+                lead_gain_db=float(getattr(args, "lead_gain_db", 0.0)),
+            )
+            if svc_out is None:
+                raise RuntimeError("Faithful vocal conversion produced no output audio.")
+            wav_svc = decode_audio_48k_stereo(svc_out)
+            wav_out = ref_mod.refine_waveform(torch.from_numpy(wav_svc).to(dev)).cpu().numpy() if ref_mod is not None else wav_svc
         elif mode in ("faithful", "faithful_remix") and enc_mod is not None and (models_root() / "dit" / "weights.safetensors").is_file() and use_cuda:
             import gc
             from ..backend.pytorch.audio_decoder import AceMusicFlashAudioDecoder
             from ..backend.pytorch.dit import AceMusicFlashDiT
 
-            # When `faithful_remix` has a target singer (`v_prof`), restyle ONLY the clean separated instrumental via FlowEdit
-            # so vocals are never degraded by ODE restyling, then layer sample-locked 3-Stem YingMusic-SVC target vocals on top!
             flowedit_wav_in = wav_trim
             if mode == "faithful_remix" and v_prof is not None and voice_mode in ("svc_3stem", "hybrid"):
                 inst_sep_48k, _, _, _ = separate_or_load_stems_48k(src_path, device=dev)
                 flowedit_wav_in = inst_sep_48k.numpy()[:, :n_samp]
 
-            codes = [0] * n_frames
-            if tok_mod_v2 is not None and hasattr(tok_mod_v2, "encode_tokens"):
-                codes = tok_mod_v2.encode_tokens(torch.from_numpy(flowedit_wav_in).unsqueeze(0).to(dev))[0][:n_frames].cpu().tolist()
-                del tok_mod_v2
-                gc.collect()
-                torch.cuda.empty_cache()
+            if tok_mod_v2 is None or not hasattr(tok_mod_v2, "encode_tokens"):
+                raise FileNotFoundError(
+                    "semantic_tokenizer_25hz.safetensors (plus MuQ/Whisper backbones) is required for FlowEdit remixing; "
+                    "run `python -m acemusic.studio.cli download`."
+                )
+            codes = tok_mod_v2.encode_tokens(torch.from_numpy(flowedit_wav_in).unsqueeze(0).to(dev))[0][:n_frames].cpu().tolist()
+            del tok_mod_v2
+            gc.collect()
+            torch.cuda.empty_cache()
 
             if hasattr(enc_mod, "encode_full_song_overlap"):
                 z_src = enc_mod.encode_full_song_overlap(torch.from_numpy(flowedit_wav_in).unsqueeze(0).to(dev))[0].T.contiguous()
@@ -1624,9 +1678,13 @@ def run_cover_workflow(args: argparse.Namespace) -> dict[str, Any]:
                 v_s = _vel_src(zt, raw_t)
                 return v_s + float(args.cfg_scale) * (v_c - v_s)
 
-            inv_lock = fireflow_midpoint_invert(_vel_src, z_src, steps=8, t_max=min(float(args.strength), 0.56)) if getattr(args, "fireflow_inversion", False) else None
             eff_cfg = min(float(args.cfg_scale), 1.42) if is_inst_restyle else float(args.cfg_scale)
             eff_tmax = min(float(args.strength), 0.56) if is_inst_restyle else float(args.strength)
+            inv_lock = (
+                fireflow_midpoint_invert(_vel_src, z_src, steps=8, t_max=eff_tmax)
+                if getattr(args, "fireflow_inversion", False)
+                else None
+            )
 
             def _vel_tgt_smooth(zt: torch.Tensor, raw_t: float) -> torch.Tensor:
                 zf = torch.cat((zt, src_pad[n_frames:].float()), dim=0)
@@ -1703,7 +1761,10 @@ def run_cover_workflow(args: argparse.Namespace) -> dict[str, Any]:
             _, dry_lead_reim, _, stem_c_dir = separate_or_load_stems_48k(src_path, device=dev)
             reim_lyrics = _text_or_file(args.lyrics)
             if not reim_lyrics:
-                reim_lyrics = transcribe_vocal_lyrics_sections(stem_c_dir / "dry_lead_44k.flac", device_str="cuda")
+                lead_stem_f = stem_c_dir / "dry_lead_44k.wav"
+                if not lead_stem_f.is_file():
+                    lead_stem_f = stem_c_dir / "dry_lead_44k.flac"
+                reim_lyrics = transcribe_vocal_lyrics_sections(lead_stem_f, device_str="cuda")
 
             src_f0_arr, _, src_vr = estimate_f0_and_hnr(dry_lead_reim.numpy(), sr=44100)
             del dry_lead_reim
@@ -1729,6 +1790,8 @@ def run_cover_workflow(args: argparse.Namespace) -> dict[str, Any]:
                 semitone_shift=semitone_shift,
                 pitch_mode=str(getattr(args, "pitch_mode", "auto_octave") or "auto_octave"),
                 svc_variant=svc_variant,
+                harmony_mode=str(getattr(args, "harmony_mode", "auto") or "auto"),
+                lead_gain_db=float(getattr(args, "lead_gain_db", 0.0)),
                 beat_ref=str(src_path),
                 bpm=None,
                 keyscale=v_prof.recommended_keyscale if v_prof else None,
@@ -1888,7 +1951,7 @@ def run_inpaint_workflow(args: argparse.Namespace) -> dict[str, Any]:
                 lm_sess_dir = out_dir / "_inp_lm_sessions"
                 lm_sess_dir.mkdir(parents=True, exist_ok=True)
                 lm_lyrics = (f"{pre_lyr.rstrip()}\n{seamless_new_lyr}" if pre_lyr else f"[Verse]\n{seamless_new_lyr}").strip()
-                n_lm_cands = min(max(1, k_cands), 4)
+                n_lm_cands = max(1, k_cands)
                 lm_branches = []
                 for ki in range(n_lm_cands):
                     b_in = Session.fork_external(
@@ -2159,23 +2222,23 @@ def run_extend_workflow(args: argparse.Namespace) -> dict[str, Any]:
     svc_applied_on_tail = False
     wav_ext: np.ndarray | None = None
 
-    with lease_ctx:
-        user_ext_lyr = _text_or_file(args.lyrics)
-        if use_cuda and user_ext_lyr and user_ext_lyr != "[Instrumental]":
-            from .cover_pipeline import transcribe_vocal_lyrics_sections
+    try:
+        with lease_ctx:
+            user_ext_lyr = _text_or_file(args.lyrics)
+            if use_cuda and user_ext_lyr and user_ext_lyr != "[Instrumental]":
+                from .cover_pipeline import transcribe_vocal_lyrics_sections
 
-            ctx_lyr = transcribe_vocal_lyrics_sections(ctx_flac, device_str="cuda")
-            if ctx_lyr and ctx_lyr != "[Instrumental]":
-                ctx_lyr = ctx_lyr.replace("[Outro]", "[Verse]").replace("[End]", "[Verse]")
-                eff_ext_lyrics = f"{ctx_lyr}\n\n{user_ext_lyr}"
+                ctx_lyr = transcribe_vocal_lyrics_sections(ctx_flac, device_str="cuda")
+                if ctx_lyr and ctx_lyr != "[Instrumental]":
+                    ctx_lyr = ctx_lyr.replace("[Outro]", "[Verse]").replace("[End]", "[Verse]")
+                    eff_ext_lyrics = f"{ctx_lyr}\n\n{user_ext_lyr}"
+                else:
+                    eff_ext_lyrics = user_ext_lyr
             else:
-                eff_ext_lyrics = user_ext_lyr
-        else:
-            eff_ext_lyrics = user_ext_lyr or "[Instrumental]"
+                eff_ext_lyrics = user_ext_lyr or "[Instrumental]"
 
-        n_ext_cands = 3 if (use_cuda and (models_root() / "dit" / "weights.safetensors").is_file()) else 1
-        ext_branches = [
-            Session.fork_external(
+            n_ext_cands = 3 if (use_cuda and (models_root() / "dit" / "weights.safetensors").is_file()) else 1
+            base_branch = Session.fork_external(
                 sess_root,
                 audio_path=ctx_flac,
                 caption=ext_caption,
@@ -2184,96 +2247,120 @@ def run_extend_workflow(args: argparse.Namespace) -> dict[str, Any]:
                 keyscale=v_prof.recommended_keyscale if (v_prof is not None and voice_mode == "native_dit") else dsp_meta["keyscale"],
                 timesignature=dsp_meta["timesignature"],
                 extend_seconds=req_extend_sec,
-                seed=int(args.seed) + bi * 23,
+                seed=int(args.seed),
                 options=ext_opts,
             )
-            for bi in range(n_ext_cands)
-        ]
-        branch = ext_branches[0]
-        fork_session_id = branch.id
-        ctx_cut_samples = int(len(branch.timeline.latent) * SAMPLES_PER_FRAME_25HZ)
+            ext_branches = [base_branch]
+            if n_ext_cands > 1:
+                shared_pcm = wav_ctx.T
+                shared_lat = base_branch.timeline.latent.copy()
+                shared_toks = list(base_branch.state["music_tokens"])
+                for bi in range(1, n_ext_cands):
+                    ext_branches.append(
+                        Session.fork_external(
+                            sess_root,
+                            pcm=shared_pcm,
+                            latent=shared_lat,
+                            music_tokens=shared_toks,
+                            caption=ext_caption,
+                            lyrics=eff_ext_lyrics,
+                            bpm=dsp_meta["bpm"],
+                            keyscale=v_prof.recommended_keyscale if (v_prof is not None and voice_mode == "native_dit") else dsp_meta["keyscale"],
+                            timesignature=dsp_meta["timesignature"],
+                            extend_seconds=req_extend_sec,
+                            seed=int(args.seed) + bi * 23,
+                            options=ext_opts,
+                        )
+                    )
+            branch = ext_branches[0]
+            fork_session_id = branch.id
+            ctx_cut_samples = int(len(branch.timeline.latent) * SAMPLES_PER_FRAME_25HZ)
+            orig_cut_samples = ctx_start_sample + ctx_cut_samples
 
-        if use_cuda and (models_root() / "dit" / "weights.safetensors").is_file():
-            import gc
+            if use_cuda and (models_root() / "dit" / "weights.safetensors").is_file():
+                import gc
 
-            gc.collect()
-            torch.cuda.empty_cache()
-            run_fork_pipeline_sessions(ext_branches, out_dir / "_logs", enable_refiner=enable_refiner)
-            # Pick the branch that generated full requested net extension without premature <im_end> or HF static
-            min_goal_samples = int(round((extra_sec + trim_tail_sec) * 0.78 * SAMPLE_RATE))
-            best_b = None
-            best_score = -1e9
-            for b_cand in ext_branches:
-                if b_cand.status == "complete" and b_cand.pcm.is_file() and b_cand.pcm.stat().st_size > (ctx_cut_samples + SAMPLE_RATE * 2) * 8:
-                    n_tot = b_cand.pcm.stat().st_size // 8
-                    gen_n = n_tot - ctx_cut_samples
-                    pcm_c = np.fromfile(b_cand.pcm, dtype="<f4").reshape(-1, 2)
-                    tail_m = pcm_c[ctx_cut_samples:, 0]
-                    spec = np.abs(np.fft.rfft(tail_m[: min(len(tail_m), 16 * SAMPLE_RATE)])) + 1e-12
-                    hf_pct = 100.0 * float(np.sum(spec[int(len(spec) * 6000 / 24000) :] ** 2) / np.sum(spec ** 2))
-                    if hf_pct > 12.0:
-                        continue
-                    dur_pen = 0.0 if gen_n >= min_goal_samples else -10.0 * ((min_goal_samples - gen_n) / float(SAMPLE_RATE))
-                    sc = dur_pen - 0.15 * abs(gen_n / float(SAMPLE_RATE) - req_extend_sec) - 0.2 * hf_pct
-                    if sc > best_score:
-                        best_score = sc
-                        best_b = b_cand
-            if best_b is not None:
-                branch = best_b
-                fork_session_id = branch.id
-            if branch.status == "complete" and branch.pcm.is_file() and branch.pcm.stat().st_size > (ctx_cut_samples + SAMPLE_RATE * 2) * 8:
-                pcm_branch = np.fromfile(branch.pcm, dtype="<f4").reshape(-1, 2).T.copy()
-                if v_prof is not None and voice_mode in ("svc_3stem", "hybrid"):
-                    pad_pre = min(ctx_cut_samples, 6 * SAMPLE_RATE)
-                    tail_raw = pcm_branch[:, ctx_cut_samples - pad_pre :]
-                    tail_in_flac = out_dir / "_ext_tail_raw_48k.flac"
-                    sf.write(str(tail_in_flac), np.clip(tail_raw.T, -0.995, 0.995), SAMPLE_RATE, format="FLAC", subtype="PCM_24")
-                    svc_tail_out, _ = _run_svc_3stem_cover(tail_in_flac, v_prof, out_dir / "_ext_svc", pitch_mode="auto_octave")
-                    tail_in_flac.unlink(missing_ok=True)
-                    if svc_tail_out is not None and svc_tail_out.is_file():
-                        w_tail_svc = decode_audio_48k_stereo(svc_tail_out)
-                        r_pre_orig = float(np.sqrt(np.mean(wav_src[:, max(0, cut_samples_full - 12 * SAMPLE_RATE) : cut_samples_full] ** 2) + 1e-12))
-                        tail_post = w_tail_svc[:, pad_pre : min(w_tail_svc.shape[-1], pad_pre + 16 * SAMPLE_RATE)]
-                        r_post_svc = float(np.sqrt(np.mean((tail_post if tail_post.shape[-1] >= SAMPLE_RATE else w_tail_svc) ** 2) + 1e-12))
-                        w_tail_svc = w_tail_svc * min(1.8, max(0.45, r_pre_orig / max(r_post_svc, 1e-5)))
-                        pcm_branch = np.concatenate([pcm_branch[:, : ctx_cut_samples - pad_pre], w_tail_svc], axis=-1)
-                        svc_applied_on_tail = True
-                    shutil.rmtree(out_dir / "_ext_svc", ignore_errors=True)
+                gc.collect()
+                torch.cuda.empty_cache()
+                run_fork_pipeline_sessions(ext_branches, out_dir / "_logs", enable_refiner=enable_refiner)
+                min_goal_samples = int(round((extra_sec + trim_tail_sec) * 0.78 * SAMPLE_RATE))
+                best_b = None
+                best_score = -1e9
+                for b_cand in ext_branches:
+                    if b_cand.status == "complete" and b_cand.pcm.is_file() and b_cand.pcm.stat().st_size > (ctx_cut_samples + SAMPLE_RATE * 2) * 8:
+                        n_tot = b_cand.pcm.stat().st_size // 8
+                        gen_n = n_tot - ctx_cut_samples
+                        pcm_c = np.memmap(b_cand.pcm, dtype="<f4", mode="r", shape=(n_tot, 2))
+                        tail_m = np.asarray(pcm_c[ctx_cut_samples : min(n_tot, ctx_cut_samples + 16 * SAMPLE_RATE), 0], dtype=np.float32)
+                        del pcm_c
+                        spec = np.abs(np.fft.rfft(tail_m)) + 1e-12
+                        hf_pct = 100.0 * float(np.sum(spec[int(len(spec) * 6000 / 24000) :] ** 2) / np.sum(spec ** 2))
+                        if hf_pct > 12.0:
+                            continue
+                        dur_pen = 0.0 if gen_n >= min_goal_samples else -10.0 * ((min_goal_samples - gen_n) / float(SAMPLE_RATE))
+                        sc = dur_pen - 0.15 * abs(gen_n / float(SAMPLE_RATE) - req_extend_sec) - 0.2 * hf_pct
+                        if sc > best_score:
+                            best_score = sc
+                            best_b = b_cand
+                if best_b is not None:
+                    branch = best_b
+                    fork_session_id = branch.id
+                if branch.status == "complete" and branch.pcm.is_file() and branch.pcm.stat().st_size > (ctx_cut_samples + SAMPLE_RATE * 2) * 8:
+                    pcm_branch = np.fromfile(branch.pcm, dtype="<f4").reshape(-1, 2).T.copy()
+                    if v_prof is not None and voice_mode in ("svc_3stem", "hybrid"):
+                        pad_pre = min(ctx_cut_samples, 6 * SAMPLE_RATE)
+                        tail_raw = pcm_branch[:, ctx_cut_samples - pad_pre :]
+                        tail_in_flac = out_dir / "_ext_tail_raw_48k.flac"
+                        try:
+                            sf.write(str(tail_in_flac), np.clip(tail_raw.T, -0.995, 0.995), SAMPLE_RATE, format="FLAC", subtype="PCM_24")
+                            svc_tail_out, _ = _run_svc_3stem_cover(tail_in_flac, v_prof, out_dir / "_ext_svc", pitch_mode="auto_octave")
+                        finally:
+                            tail_in_flac.unlink(missing_ok=True)
+                        if svc_tail_out is not None and svc_tail_out.is_file():
+                            w_tail_svc = decode_audio_48k_stereo(svc_tail_out)
+                            r_pre_orig = float(np.sqrt(np.mean(wav_src[:, max(0, orig_cut_samples - 12 * SAMPLE_RATE) : orig_cut_samples] ** 2) + 1e-12))
+                            tail_post = w_tail_svc[:, pad_pre : min(w_tail_svc.shape[-1], pad_pre + 16 * SAMPLE_RATE)]
+                            r_post_svc = float(np.sqrt(np.mean((tail_post if tail_post.shape[-1] >= SAMPLE_RATE else w_tail_svc) ** 2) + 1e-12))
+                            w_tail_svc = w_tail_svc * min(1.8, max(0.45, r_pre_orig / max(r_post_svc, 1e-5)))
+                            pcm_branch = np.concatenate([pcm_branch[:, : ctx_cut_samples - pad_pre], w_tail_svc], axis=-1)
+                            svc_applied_on_tail = True
+                        shutil.rmtree(out_dir / "_ext_svc", ignore_errors=True)
 
-                valley_offset = 0
-                search_back = min(int(1.2 * SAMPLE_RATE), max(0, cut_samples_full - SAMPLE_RATE * 2), max(0, ctx_cut_samples - SAMPLE_RATE * 2))
-                if search_back >= int(0.2 * SAMPLE_RATE):
-                    hop_v = int(0.02 * SAMPLE_RATE)
-                    win_v = int(0.06 * SAMPLE_RATE)
-                    best_e = 1e9
-                    for off in range(-search_back, 0, hop_v):
-                        s_orig = wav_src[:, cut_samples_full + off - win_v : cut_samples_full + off]
-                        s_br = pcm_branch[:, ctx_cut_samples + off - win_v : ctx_cut_samples + off]
-                        e = float(np.mean(s_orig ** 2) + np.mean(s_br ** 2))
-                        if e < best_e:
-                            best_e = e
-                            valley_offset = off
-                c_orig = cut_samples_full + valley_offset
-                c_br = ctx_cut_samples + valley_offset
-                fade = min(int(0.38 * SAMPLE_RATE), c_orig // 4, (pcm_branch.shape[-1] - c_br) // 4)
-                if fade > 0:
-                    w = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, fade, dtype=np.float32)))
-                    seam = (1.0 - w)[None, :] * wav_src[:, c_orig - fade : c_orig] + w[None, :] * pcm_branch[:, c_br - fade : c_br]
-                    wav_ext = np.concatenate([wav_src[:, : c_orig - fade], seam, pcm_branch[:, c_br:]], axis=-1)
+                    valley_offset = 0
+                    search_back = min(int(1.2 * SAMPLE_RATE), max(0, orig_cut_samples - SAMPLE_RATE * 2), max(0, ctx_cut_samples - SAMPLE_RATE * 2))
+                    if search_back >= int(0.2 * SAMPLE_RATE):
+                        hop_v = int(0.02 * SAMPLE_RATE)
+                        win_v = int(0.06 * SAMPLE_RATE)
+                        best_e = 1e9
+                        for off in range(-search_back, 0, hop_v):
+                            s_orig = wav_src[:, orig_cut_samples + off - win_v : orig_cut_samples + off]
+                            s_br = pcm_branch[:, ctx_cut_samples + off - win_v : ctx_cut_samples + off]
+                            e = float(np.mean(s_orig ** 2) + np.mean(s_br ** 2))
+                            if e < best_e:
+                                best_e = e
+                                valley_offset = off
+                    c_orig = orig_cut_samples + valley_offset
+                    c_br = ctx_cut_samples + valley_offset
+                    fade = min(int(0.38 * SAMPLE_RATE), c_orig // 4, (pcm_branch.shape[-1] - c_br) // 4)
+                    if fade > 0:
+                        w = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, fade, dtype=np.float32)))
+                        seam = (1.0 - w)[None, :] * wav_src[:, c_orig - fade : c_orig] + w[None, :] * pcm_branch[:, c_br - fade : c_br]
+                        wav_ext = np.concatenate([wav_src[:, : c_orig - fade], seam, pcm_branch[:, c_br:]], axis=-1)
+                    else:
+                        wav_ext = np.concatenate([wav_src[:, :c_orig], pcm_branch[:, c_br:]], axis=-1)
+                    rendered_via_pipeline = True
                 else:
-                    wav_ext = np.concatenate([wav_src[:, :c_orig], pcm_branch[:, c_br:]], axis=-1)
-                rendered_via_pipeline = True
-
-    if wav_ext is None:
-        # CPU-only dry-run fallback when CUDA is disabled in unit tests
-        ext_samples = int(round(extra_sec * SAMPLE_RATE))
-        tail_ref = wav_src[:, -min(wav_src.shape[-1], ext_samples) :]
-        reps = int(math.ceil(ext_samples / max(1, tail_ref.shape[-1])))
-        tail_synth = np.tile(tail_ref, (1, reps))[:, :ext_samples]
-        wav_ext = np.concatenate([wav_src, tail_synth], axis=-1)
-
-    shutil.rmtree(out_dir / "_logs", ignore_errors=True)
-    ctx_flac.unlink(missing_ok=True)
+                    raise RuntimeError("External continuation failed: no branch produced valid continuation audio.")
+            else:
+                raise RuntimeError(
+                    "External continuation (`extend`) requires a CUDA GPU and ACE-Music-V1-Flash weights; "
+                    "run `python -m acemusic.studio.cli doctor`."
+                )
+    finally:
+        shutil.rmtree(out_dir / "_logs", ignore_errors=True)
+        shutil.rmtree(out_dir / "_ext_svc", ignore_errors=True)
+        ctx_flac.unlink(missing_ok=True)
+        shutil.rmtree(sess_root, ignore_errors=True)
     dst_flac = out_dir / "extended_master_24bit_48k.flac"
     dst_mp3 = out_dir / "extended_master_320k.mp3"
     lufs_info = export_lufs14_24bit_flac(wav_ext, dst_flac, dst_mp3)
@@ -2344,6 +2431,12 @@ def build_studio_parser() -> argparse.ArgumentParser:
     p_dl.add_argument("--repo-id", default=STUDIO_HF_REPO, help="Hugging Face model repository ID")
     p_dl.add_argument("--revision", default=None, help="Optional git commit hash or tag to pin")
     p_dl.add_argument("--with-rvc-base", action="store_true", help="Also pre-download 48 kHz RVC v2 base assets (ContentVec, RMVPE, f0G48k)")
+    p_dl.add_argument(
+        "--with-tokenizer-backbones",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Also pre-download MuQ and Whisper-large-v3 backbones for AceSemanticTokenizerV2 (default: enabled)",
+    )
 
     # 0b. doctor
     p_doc = sub.add_parser("doctor", help="Inspect Studio & upstream weight paths and verify checkpoint integrity")
@@ -2357,6 +2450,7 @@ def build_studio_parser() -> argparse.ArgumentParser:
     p_enr.add_argument("--delivery-mode", choices=("auto", "spoken", "sung"), default="auto")
     p_enr.add_argument("--scale-mode", choices=("auto", "minor", "major"), default="auto")
     p_enr.add_argument("--train-rvc", action=argparse.BooleanOptionalAction, default=True, help="Train 48 kHz RVC v2 voice automatically")
+    p_enr.add_argument("--force", action="store_true", help="Force RVC v2 retraining even when a cached model exists")
     p_enr.add_argument("--voicebank-dir", default=None)
     p_enr.add_argument("--list", action="store_true", help="List enrolled VoiceBankV2 profiles")
 
@@ -2489,7 +2583,17 @@ def main(argv: list[str] | None = None) -> None:
     cmd = args.subcommand
 
     if cmd == "download":
-        print(json.dumps(download_studio_models(repo_id=args.repo_id, revision=args.revision, with_rvc_base=args.with_rvc_base), indent=2))
+        print(
+            json.dumps(
+                download_studio_models(
+                    repo_id=args.repo_id,
+                    revision=args.revision,
+                    with_rvc_base=args.with_rvc_base,
+                    with_tokenizer_backbones=args.with_tokenizer_backbones,
+                ),
+                indent=2,
+            )
+        )
     elif cmd == "doctor":
         print(json.dumps(doctor_studio_environment(strict_load=args.strict_load), indent=2))
     elif cmd == "enroll":
@@ -2507,10 +2611,14 @@ def main(argv: list[str] | None = None) -> None:
             preferred_scale_mode=args.scale_mode,
         )
         out_payload = prof.to_dict()
-        if getattr(args, "train_rvc", True) and torch.cuda.is_available() and os.environ.get("CUDA_VISIBLE_DEVICES", "0") != "":
+        if getattr(args, "train_rvc", True):
+            if not (torch.cuda.is_available() and os.environ.get("CUDA_VISIBLE_DEVICES", "0") != ""):
+                raise RuntimeError("`enroll --train-rvc` requires a CUDA GPU; pass `--no-train-rvc` on CPU-only hosts.")
             from .rvc_v2_48k import ensure_rvc_v2_voice_trained
 
-            out_payload["rvc_v2"] = ensure_rvc_v2_voice_trained(prof, device=torch.device("cuda"))
+            out_payload["rvc_v2"] = ensure_rvc_v2_voice_trained(
+                prof, device=torch.device("cuda"), force_retrain=bool(getattr(args, "force", False))
+            )
         print(json.dumps(out_payload, indent=2))
     elif cmd == "train-voice":
         from .rvc_v2_48k import ensure_rvc_v2_voice_trained

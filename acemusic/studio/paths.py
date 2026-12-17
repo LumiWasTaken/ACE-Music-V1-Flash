@@ -60,3 +60,18 @@ def outputs_root() -> Path:
     if env := os.environ.get("ACEMUSIC_OUTPUTS_DIR"):
         return Path(env).expanduser().resolve()
     return data_dir() / "outputs"
+
+
+def resolve_lm_dir(root: Path | None = None) -> Path | None:
+    """Resolve the installed Flash language model directory across BF16 and quantized layouts."""
+    m_root = root or models_root()
+    settings = read_settings()
+    if target := settings.get("music_drafter_target"):
+        p = Path(target).expanduser()
+        if (p / "config.json").is_file():
+            return p.resolve()
+    for sub in ("lm", "lm-int8", "lm-int4", "lm-fp8", "lm-mxfp8"):
+        cand = m_root / sub
+        if (cand / "config.json").is_file():
+            return cand.resolve()
+    return None

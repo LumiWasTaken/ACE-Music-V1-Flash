@@ -661,7 +661,12 @@ class SpecRefinerUniversal4096(nn.Module):
         else:
             sf_path = d
             cfg_path = d.with_name("refiner_config.json")
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+        if not cfg_path.is_file():
+            raise FileNotFoundError(
+                f"Missing required refiner_config.json next to {sf_path}. "
+                "Place refiner_config.json alongside the weights or run `python -m acemusic.studio.cli download`."
+            )
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         init_keys = (
             "input_freq_bins",
             "num_bands",

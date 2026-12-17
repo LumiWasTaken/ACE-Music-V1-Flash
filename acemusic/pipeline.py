@@ -13,6 +13,7 @@ import numpy as np
 
 from .host.logging_setup import get_logger
 from .process import Worker
+from .quality_gate import measure_static_quality
 from .session import Session
 from .timeline import CODEC_TAIL, CONTEXT, FRAME_RATE, SAMPLE_RATE, SAMPLES_PER_FRAME, WINDOW_FRAMES
 
@@ -207,6 +208,24 @@ class Pipeline:
                 if hold:
                     lm.send({"control": "resume"})
 
+    @staticmethod
+    def _effective_static_gate(options: dict) -> float | None:
+        if options.get("static_gate") is not None:
+            val = float(options["static_gate"])
+            return val if val > 0.0 else None
+        env_gate = os.environ.get("ACEMUSIC_STATIC_GATE", "").strip()
+        if env_gate:
+            val = float(env_gate)
+            return val if val > 0.0 else None
+        return None
+
+    @staticmethod
+    def _effective_qc_retries(options: dict) -> int:
+        if options.get("qc_retries") is not None:
+            return max(0, int(options["qc_retries"]))
+        env_ret = os.environ.get("ACEMUSIC_QC_RETRIES", "").strip()
+        return max(0, int(env_ret)) if env_ret else 3
+
     def render_window(self, session: Session, window):
         """Denoise and decode one window, then accept it into the timeline."""
         state = session.state
@@ -216,71 +235,110 @@ class Pipeline:
         pcm = str(work / "decoded.npy")
         np.save(ref, session.timeline.reference(window), allow_pickle=False)
         # Every window of a song uses the song's seed, as the reference implementation does.
-        seed = session.options["seed"]
-        log.debug("DiT window {}-{} ({} frames) starts", window.start, window.end, window.end - window.start)
-        dit_req = dict(
-            music_tokens=state["music_tokens"][window.start : window.end],
-            condition=state["condition"],
-            seed=seed,
-            reference=ref,
-            redo=window.redo,
-            out=latent,
-            sampler=session.options["sampler"],
-            steps=session.options.get("steps"),
-            cfg_scale=session.options.get("cfg_scale"),
-            shift=session.options.get("shift"),
-            frame_offset=(window.start if os.environ.get("ACEMUSIC_WINDOW_NOISE_OFFSET") == "1" else 0),
-        )
-        dit = self.call_audio("dit", dit_req)
-        session.emit("dit", start=window.start, end=window.end, locked=window.locked, redo=window.redo, **dit)
-        log.info(
-            "DiT window {}-{}: {} frames, {} steps in {:.2f} s ({})",
-            window.start,
-            window.end,
-            dit.get("frames", window.end - window.start),
-            dit.get("steps", "?"),
-            dit.get("seconds", 0.0),
-            dit.get("sampler", session.options["sampler"]),
-        )
-        if session.cancelled.is_set():
-            return
-        worker = self.workers["decoder"]
-        worker.wait_ready()
-        request = dict(latent=latent, seed=seed, out=pcm)
-        first_seconds = 0.0
-        # A retake at zero can have old audio to blend even with no latent overlap.
-        if (
-            window.start == 0
+        base_seed = session.options["seed"]
+        gate = self._effective_static_gate(session.options)
+        max_attempts = 1 + (self._effective_qc_retries(session.options) if gate is not None else 0)
+        enable_refiner = session.options.get("enable_refiner")
+
+        # Streaming first-packet early publish is only valid when no retry loop can discard the prefix.
+        allow_early_first = (
+            gate is None
+            and window.start == 0
             and window.overlap == 0
             and window.stable_pcm_end > 0
             and session.timeline.committed == 0
             and not len(session.timeline.pending)
-        ):
-            # Publish the first packet and its edit data together under the session lock.
-            first = self.call_audio("decoder", dict(request, first_piece=True))
-            first_seconds = first["seconds"]
-            prefix = np.load(pcm, allow_pickle=False)
-            prefix = prefix[: window.stable_pcm_end]
-            with session.lock:
-                if session.cancelled.is_set():
-                    return
-                frames = len(prefix) // SAMPLES_PER_FRAME
-                packet_latent = np.load(latent, allow_pickle=False)[:frames].copy()
-                session.append(0, prefix)
-                session.timeline.first_packet_latent = packet_latent
-                session.timeline.committed = len(prefix)
-        request["pcm_start"] = session.timeline.committed - window.start * SAMPLES_PER_FRAME
-        decoded = self.call_audio("decoder", request)
-        decoded["seconds"] += first_seconds
-        decoded["first_piece_seconds"] = first_seconds
-        # The event keeps its original name: saved songs and the page's timeline read it.
-        session.emit("decoder", start=window.start, end=window.end, **decoded)
+        )
+
+        best_pair: tuple[np.ndarray, np.ndarray] | None = None
+        best_quality = -1e9
+        best_decoded: dict = {}
+
+        for attempt_idx in range(max_attempts):
+            if session.cancelled.is_set():
+                return
+            seed = (base_seed + attempt_idx * 7919) & 0x7FFFFFFF if attempt_idx > 0 else base_seed
+            log.debug("DiT window {}-{} ({} frames) starts (attempt {})", window.start, window.end, window.end - window.start, attempt_idx + 1)
+            dit_req = dict(
+                music_tokens=state["music_tokens"][window.start : window.end],
+                condition=state["condition"],
+                seed=seed,
+                reference=ref,
+                redo=window.redo,
+                out=latent,
+                sampler=session.options["sampler"],
+                steps=session.options.get("steps"),
+                cfg_scale=session.options.get("cfg_scale"),
+                shift=session.options.get("shift"),
+                frame_offset=(window.start if os.environ.get("ACEMUSIC_WINDOW_NOISE_OFFSET") == "1" else 0),
+            )
+            dit = self.call_audio("dit", dit_req)
+            session.emit("dit", start=window.start, end=window.end, locked=window.locked, redo=window.redo, **dit)
+            log.info(
+                "DiT window {}-{}: {} frames, {} steps in {:.2f} s ({})",
+                window.start,
+                window.end,
+                dit.get("frames", window.end - window.start),
+                dit.get("steps", "?"),
+                dit.get("seconds", 0.0),
+                dit.get("sampler", session.options["sampler"]),
+            )
+            if session.cancelled.is_set():
+                return
+            worker = self.workers["decoder"]
+            worker.wait_ready()
+            request = dict(latent=latent, seed=seed, out=pcm)
+            if enable_refiner is not None:
+                request["enable_refiner"] = enable_refiner
+            first_seconds = 0.0
+            if allow_early_first and attempt_idx == 0:
+                first = self.call_audio("decoder", dict(request, first_piece=True))
+                first_seconds = first["seconds"]
+                prefix = np.load(pcm, allow_pickle=False)[: window.stable_pcm_end]
+                with session.lock:
+                    if session.cancelled.is_set():
+                        return
+                    frames_p = len(prefix) // SAMPLES_PER_FRAME
+                    packet_latent = np.load(latent, allow_pickle=False)[:frames_p].copy()
+                    session.append(0, prefix)
+                    session.timeline.first_packet_latent = packet_latent
+                    session.timeline.committed = len(prefix)
+            request["pcm_start"] = session.timeline.committed - window.start * SAMPLES_PER_FRAME
+            decoded = self.call_audio("decoder", request)
+            decoded["seconds"] += first_seconds
+            decoded["first_piece_seconds"] = first_seconds
+            cur_lat = np.load(latent)
+            cur_pcm = np.load(pcm)
+            if gate is None:
+                best_pair = (cur_lat, cur_pcm)
+                best_decoded = decoded
+                break
+            qc = measure_static_quality(cur_pcm, static_gate=gate)
+            q_score = float(qc["quality"])
+            if q_score > best_quality:
+                best_quality = q_score
+                best_pair = (cur_lat, cur_pcm)
+                best_decoded = decoded
+            session.emit("quality_gate", start=window.start, end=window.end, attempt=attempt_idx + 1, seed=seed, **qc)
+            if qc["passed"]:
+                break
+            log.warning(
+                "window {}-{} static gate retry {}/{}: {}",
+                window.start,
+                window.end,
+                attempt_idx + 1,
+                max_attempts - 1,
+                qc["reason"],
+            )
+
+        assert best_pair is not None
+        session.emit("decoder", start=window.start, end=window.end, **best_decoded)
         log.info(
             "decoder window {}-{}: {} samples in {:.2f} s",
             window.start,
             window.end,
-            decoded.get("samples", 0),
-            decoded.get("seconds", 0.0),
+            best_decoded.get("samples", 0),
+            best_decoded.get("seconds", 0.0),
         )
         if session.cancelled.is_set():
             return
@@ -288,58 +346,95 @@ class Pipeline:
             session.append(
                 *session.timeline.accept(
                     window,
-                    np.load(latent),
-                    np.load(pcm),
-                    pcm_start=decoded.get("pcm_start", 0),
-                    codec_tail=decoded.get("codec_tail", CODEC_TAIL),
+                    best_pair[0],
+                    best_pair[1],
+                    pcm_start=best_decoded.get("pcm_start", 0),
+                    codec_tail=best_decoded.get("codec_tail", CODEC_TAIL),
                 )
             )
 
     def render_whole(self, session: Session, collect_condition=None):
-        """Non-streaming: one DiT pass over every frame of the song, then one decode."""
+        """Non-streaming: one DiT pass over every frame of the song, then one decode (with optional static-gate retry)."""
         if collect_condition is not None:
             collect_condition()
-        state, work, seed = session.state, session.directory, session.options["seed"]
+        state, work, base_seed = session.state, session.directory, session.options["seed"]
         ref, latent, pcm = (str(work / name) for name in ("overlap.npy", "window.npy", "decoded.npy"))
         np.save(ref, np.empty((0, session.timeline.latent_dim), np.float32), allow_pickle=False)
         frames = len(state["music_tokens"])
-        log.info("whole-song DiT pass over {} frames starts", frames)
-        dit_req = dict(
-            music_tokens=state["music_tokens"],
-            condition=state["condition"],
-            seed=seed,
-            reference=ref,
-            redo=0,
-            out=latent,
-            sampler=session.options["sampler"],
-            steps=session.options.get("steps"),
-            cfg_scale=session.options.get("cfg_scale"),
-            shift=session.options.get("shift"),
-            full_context=True,
-        )
-        dit = self.call_audio("dit", dit_req)
-        session.emit("dit", start=0, end=frames, locked=0, redo=0, **dit)
-        log.info(
-            "whole-song DiT: {} frames, {} steps in {:.2f} s",
-            dit.get("frames", frames),
-            dit.get("steps", "?"),
-            dit.get("seconds", 0.0),
-        )
-        if session.cancelled.is_set():
-            return
-        worker = self.workers["decoder"]
-        worker.wait_ready()
-        decoded = self.call_audio("decoder", dict(latent=latent, seed=seed, out=pcm))
-        session.emit("decoder", start=0, end=frames, **decoded)
-        log.info("whole-song decode: {} samples in {:.2f} s", decoded.get("samples", 0), decoded.get("seconds", 0.0))
+        gate = self._effective_static_gate(session.options)
+        max_attempts = 1 + (self._effective_qc_retries(session.options) if gate is not None else 0)
+        enable_refiner = session.options.get("enable_refiner")
+
+        best_audio: np.ndarray | None = None
+        best_latent: np.ndarray | None = None
+        best_quality = -1e9
+        best_decoded: dict = {}
+
+        for attempt_idx in range(max_attempts):
+            if session.cancelled.is_set():
+                return
+            seed = (base_seed + attempt_idx * 7919) & 0x7FFFFFFF if attempt_idx > 0 else base_seed
+            log.info("whole-song DiT pass over {} frames starts (seed {}, attempt {}/{})", frames, seed, attempt_idx + 1, max_attempts)
+            dit_req = dict(
+                music_tokens=state["music_tokens"],
+                condition=state["condition"],
+                seed=seed,
+                reference=ref,
+                redo=0,
+                out=latent,
+                sampler=session.options["sampler"],
+                steps=session.options.get("steps"),
+                cfg_scale=session.options.get("cfg_scale"),
+                shift=session.options.get("shift"),
+                full_context=True,
+            )
+            dit = self.call_audio("dit", dit_req)
+            session.emit("dit", start=0, end=frames, locked=0, redo=0, **dit)
+            log.info(
+                "whole-song DiT: {} frames, {} steps in {:.2f} s ({})",
+                dit.get("frames", frames),
+                dit.get("steps", "?"),
+                dit.get("seconds", 0.0),
+                dit.get("sampler", session.options["sampler"]),
+            )
+            if session.cancelled.is_set():
+                return
+            worker = self.workers["decoder"]
+            worker.wait_ready()
+            dec_req = dict(latent=latent, seed=seed, out=pcm)
+            if enable_refiner is not None:
+                dec_req["enable_refiner"] = enable_refiner
+            decoded = self.call_audio("decoder", dec_req)
+            cur_audio = np.load(pcm)
+            cur_lat = np.load(latent).astype(np.float32, copy=False)
+            if gate is None:
+                best_audio, best_latent, best_decoded = cur_audio, cur_lat, decoded
+                break
+            qc = measure_static_quality(cur_audio, static_gate=gate)
+            q_score = float(qc["quality"])
+            if q_score > best_quality:
+                best_quality = q_score
+                best_audio, best_latent, best_decoded = cur_audio, cur_lat, decoded
+            session.emit("quality_gate", start=0, end=frames, attempt=attempt_idx + 1, seed=seed, **qc)
+            if qc["passed"]:
+                break
+            log.warning(
+                "whole-song static gate retry {}/{}: {}",
+                attempt_idx + 1,
+                max_attempts - 1,
+                qc["reason"],
+            )
+
+        assert best_audio is not None and best_latent is not None
+        session.emit("decoder", start=0, end=frames, **best_decoded)
+        log.info("whole-song decode: {} samples in {:.2f} s", best_decoded.get("samples", 0), best_decoded.get("seconds", 0.0))
         if session.cancelled.is_set():
             return
         with session.lock:
-            audio = np.load(pcm)
-            session.timeline.latent = np.load(latent).astype(np.float32, copy=False)
+            session.timeline.latent = best_latent
             session.timeline.validate_latent()
-            session.append(0, audio)
-            session.timeline.committed = len(audio)
+            session.append(0, best_audio)
+            session.timeline.committed = len(best_audio)
 
     def run_group(self, sessions):
         """Several new songs at once. The language model decodes their stages together (its

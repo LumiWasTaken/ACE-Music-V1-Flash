@@ -1,3 +1,4 @@
+# Notice of Modification: Modified from upstream ACE-Music/ACE-Music-V1-Flash for ACE-Music-Studio (2026).
 """Decode audio latents to 48 kHz stereo with the native PyTorch spectral model."""
 
 import json
@@ -72,6 +73,8 @@ class AceMusicFlashAudioDecoder:
             self.model = SpecDecoder(C0=config["width"])
         _load_folded(self.model, assets / "weights.safetensors")
         self.window = torch.hann_window(config.get("fft_size", 4096)).to(self.device)
+        self.cpu_istft = os.environ.get("ACEMUSIC_CPU_ISTFT", "0") == "1"
+        self.cpu_window = self.window.cpu() if self.cpu_istft else None
         self.model.requires_grad_(False).eval()
         # The network runs in float16 on CUDA (and Moore Threads' MUSA) and on Intel GPUs by
         # default. On CUDA that is about 2.5 times faster with half the weights and activations,
@@ -96,6 +99,25 @@ class AceMusicFlashAudioDecoder:
         )
         self.overlap = config.get("chunk_overlap", 32)
         self.samples_per_latent = config.get("samples_per_latent", 1920)
+        self.refiner = self._load_optional_refiner()
+
+    def _load_optional_refiner(self):
+        """Load `SpecRefinerUniversal4096` only when `ACEMUSIC_SPEC_REFINER=1` or `ACEMUSIC_ENABLE_REFINER=1`."""
+        flag = os.environ.get("ACEMUSIC_SPEC_REFINER") or os.environ.get("ACEMUSIC_ENABLE_REFINER")
+        if flag != "1":
+            return None
+        from ...studio.paths import studio_models_dir
+        from ...studio.spec_refiner_universal import SpecRefinerUniversal4096
+
+        candidates = []
+        if env_p := os.environ.get("ACEMUSIC_REFINER_PATH", "").strip():
+            candidates.append(Path(env_p).expanduser())
+        s_dir = studio_models_dir()
+        candidates.extend([s_dir / "spec_refiner_4096.safetensors", s_dir / "refiner.safetensors"])
+        for p in candidates:
+            if p.is_file() and p.with_name("refiner_config.json").is_file():
+                return SpecRefinerUniversal4096.from_export(p, device=self.device)
+        return None
 
     @torch.inference_mode()
     def _decode_chunk(self, latent):
@@ -106,7 +128,12 @@ class AceMusicFlashAudioDecoder:
         stereo = torch.cat((left, right), dim=0).float()
         spectrum = torch.complex(stereo[:, 0], stereo[:, 1]).transpose(1, 2)
         spectrum = F.pad(spectrum, (0, 0, 0, 1))  # the head omits the Nyquist bin
-        waveforms = istft_center_true(spectrum, 4096, 480, 4096, self.window, len(latent) * self.samples_per_latent)
+        if self.cpu_istft:
+            waveforms = istft_center_true(
+                spectrum.cpu(), 4096, 480, 4096, self.cpu_window, len(latent) * self.samples_per_latent
+            ).to(self.device)
+        else:
+            waveforms = istft_center_true(spectrum, 4096, 480, 4096, self.window, len(latent) * self.samples_per_latent)
         return waveforms.transpose(0, 1).contiguous()
 
     def iter_pcm(self, latent, *, start_sample=0):
@@ -132,7 +159,16 @@ class AceMusicFlashAudioDecoder:
             yield audio[position - start * spl : (stable_end - start) * spl]
             position = stable_end * spl
 
-    def decode(self, latent, *, start_sample=0):
+    def decode(self, latent, *, start_sample=0, enable_refiner=None):
         """Render the requested suffix as one contiguous [samples, 2] tensor."""
         pieces = list(self.iter_pcm(latent, start_sample=start_sample))
-        return torch.cat(pieces) if pieces else self.window.new_empty((0, 2))
+        if not pieces:
+            return self.window.new_empty((0, 2))
+        audio = torch.cat(pieces)
+        use_ref = self.refiner is not None and (enable_refiner is not False)
+        if use_ref and len(audio) >= 4096:
+            refined = self.refiner.refine_waveform(
+                audio.T.contiguous(), chunk_stft_frames=512, use_cpu_pocketfft=self.cpu_istft
+            )
+            return refined.T.contiguous()
+        return audio

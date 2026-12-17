@@ -72,8 +72,22 @@ def si_sdr_db(ref: torch.Tensor, est: torch.Tensor) -> float:
 def evaluate_directory(audio_dir: Path, device: str = "cpu", max_sec: float = 30.0) -> dict[str, Any]:
     dev = torch.device(device)
     s_dir = studio_models_dir()
-    enc_ckpt = next(p for p in (s_dir / "spec_encoder_4096.safetensors", s_dir / "ace_spec_encoder_v2.safetensors") if p.is_file())
-    ref_ckpt = next(p for p in (s_dir / "spec_refiner_4096.safetensors", s_dir / "refiner.safetensors") if p.is_file())
+    enc_ckpt = next(
+        (p for p in (s_dir / "spec_encoder_4096.safetensors", s_dir / "ace_spec_encoder_v2.safetensors") if p.is_file()),
+        None,
+    )
+    if enc_ckpt is None:
+        raise FileNotFoundError(
+            f"SpecEncoder-4096 weights not found in {s_dir}; run `python -m acemusic.studio.cli download`."
+        )
+    ref_ckpt = next(
+        (p for p in (s_dir / "spec_refiner_4096.safetensors", s_dir / "refiner.safetensors") if p.is_file()),
+        None,
+    )
+    if ref_ckpt is None:
+        raise FileNotFoundError(
+            f"SpecRefiner-4096 weights not found in {s_dir}; run `python -m acemusic.studio.cli download`."
+        )
 
     enc = AceSpecEncoderV2.from_pretrained(enc_ckpt, device=dev)
     ref = SpecRefinerUniversal4096.from_export(ref_ckpt, device=dev)
@@ -87,8 +101,16 @@ def evaluate_directory(audio_dir: Path, device: str = "cpu", max_sec: float = 30
 
     files = sorted([p for p in audio_dir.iterdir() if p.suffix.lower() in (".flac", ".wav", ".mp3")])
     rows: list[dict[str, Any]] = []
+    skipped_errors: list[dict[str, str]] = []
     for f in files:
-        wav = _load_stereo_48k(f, max_sec=max_sec).to(dev)
+        try:
+            wav = _load_stereo_48k(f, max_sec=max_sec).to(dev)
+        except Exception as exc:
+            skipped_errors.append({"file": f.name, "error": str(exc)})
+            continue
+        if wav.shape[-1] < 1920:
+            skipped_errors.append({"file": f.name, "error": "audio shorter than one 25 Hz frame"})
+            continue
         z0 = enc.encode(wav.unsqueeze(0))
         wav_ref = ref.refine_waveform(wav)
 
@@ -120,7 +142,12 @@ def evaluate_directory(audio_dir: Path, device: str = "cpu", max_sec: float = 30
                 item["roundtrip_z1_closed_loop_si_sdr_db"] = round(si_sdr_db(wav, dec_z1), 3)
         rows.append(item)
 
-    summary: dict[str, Any] = {"num_files": len(rows), "device": str(dev), "tracks": rows}
+    summary: dict[str, Any] = {
+        "num_files": len(rows),
+        "skipped_files": skipped_errors,
+        "device": str(dev),
+        "tracks": rows,
+    }
     if rows:
         summary["mean_refiner_lowband_max_diff_db"] = round(
             float(np.mean([r["refiner_lowband_below_4500hz_max_diff_db"] for r in rows])), 5

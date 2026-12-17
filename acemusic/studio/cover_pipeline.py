@@ -14,6 +14,7 @@ Supports local audio files across four modes:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import importlib.machinery
 import json
@@ -110,34 +111,7 @@ def _has_inproc_svc_deps() -> bool:
         return False
 
 
-def _setup_ying_offline_env() -> dict[str, Path]:
-    for m_name in ("tensorboard", "torch.utils.tensorboard"):
-        if m_name not in sys.modules:
-            mod = types.ModuleType(m_name)
-            mod.__spec__ = importlib.machinery.ModuleSpec(m_name, None)
-            mod.SummaryWriter = object  # type: ignore[attr-defined]
-            mod.FileWriter = object  # type: ignore[attr-defined]
-            sys.modules[m_name] = mod
-    for r_name in ("Remix", "Remix.auger"):
-        if r_name not in sys.modules:
-            rmod = types.ModuleType(r_name)
-            rmod.__spec__ = importlib.machinery.ModuleSpec(r_name, None)
-            rmod.echo_then_reverb_save = lambda *a, **k: None  # type: ignore[attr-defined]
-            sys.modules[r_name] = rmod
-
-    os.environ["HF_HUB_CACHE"] = str(HF_CACHE_DIR)
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    os.environ["TRANSFORMERS_OFFLINE"] = "1"
-
-    import torchaudio
-
-    torchaudio.load = lambda p, *a, **k: (  # type: ignore[assignment]
-        lambda d, r: (torch.from_numpy(d.T.copy()), r)
-    )(*sf.read(str(p), dtype="float32", always_2d=True))
-    torchaudio.save = lambda p, t, r, *a, **k: sf.write(  # type: ignore[assignment]
-        str(p), t.detach().cpu().numpy().T, int(r), subtype="PCM_24"
-    )
-
+def _resolve_ying_checkpoints() -> dict[str, Path]:
     return {
         "rmvpe": studio_models_dir() / "rvc_v2_48k" / "rmvpe.pt",
         "campplus": next(SEED_VC_CKPT_DIR.rglob("campplus_cn_common.bin")),
@@ -147,6 +121,77 @@ def _setup_ying_offline_env() -> dict[str, Path]:
         "whisper": next((HF_CACHE_DIR / "models--openai--whisper-small" / "snapshots").iterdir()),
         "bigvgan": next((HF_CACHE_DIR / "models--nvidia--bigvgan_v2_44khz_128band_512x" / "snapshots").iterdir()),
     }
+
+
+@contextlib.contextmanager
+def _scoped_ying_env(*extra_sys_paths: Path | str):
+    """Temporarily scope YingMusic/RoFormer sys.path, stub modules, env vars, and torchaudio I/O."""
+    import torchaudio
+
+    saved_sys_path = list(sys.path)
+    saved_env = {k: os.environ.get(k) for k in ("HF_HUB_CACHE", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")}
+    saved_ta_load = torchaudio.load
+    saved_ta_save = torchaudio.save
+    added_modules: list[str] = []
+
+    try:
+        for m_name in ("tensorboard", "torch.utils.tensorboard"):
+            if m_name not in sys.modules:
+                mod = types.ModuleType(m_name)
+                mod.__spec__ = importlib.machinery.ModuleSpec(m_name, None)
+                mod.SummaryWriter = object  # type: ignore[attr-defined]
+                mod.FileWriter = object  # type: ignore[attr-defined]
+                sys.modules[m_name] = mod
+                added_modules.append(m_name)
+        for r_name in ("Remix", "Remix.auger"):
+            if r_name not in sys.modules:
+                rmod = types.ModuleType(r_name)
+                rmod.__spec__ = importlib.machinery.ModuleSpec(r_name, None)
+                rmod.echo_then_reverb_save = lambda *a, **k: None  # type: ignore[attr-defined]
+                sys.modules[r_name] = rmod
+                added_modules.append(r_name)
+
+        os.environ["HF_HUB_CACHE"] = str(HF_CACHE_DIR)
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
+        torchaudio.load = lambda p, *a, **k: (  # type: ignore[assignment]
+            lambda d, r: (torch.from_numpy(d.T.copy()), r)
+        )(*sf.read(str(p), dtype="float32", always_2d=True))
+        torchaudio.save = lambda p, t, r, *a, **k: sf.write(  # type: ignore[assignment]
+            str(p), t.detach().cpu().numpy().T, int(r), subtype="PCM_24"
+        )
+
+        for sp in reversed(extra_sys_paths):
+            sp_s = str(sp)
+            if sp_s not in sys.path:
+                sys.path.insert(0, sp_s)
+
+        yield _resolve_ying_checkpoints()
+    finally:
+        sys.path[:] = saved_sys_path
+        torchaudio.load = saved_ta_load
+        torchaudio.save = saved_ta_save
+        for m_name in added_modules:
+            sys.modules.pop(m_name, None)
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+@contextlib.contextmanager
+def _scoped_sys_path(*paths: Path | str):
+    saved = list(sys.path)
+    try:
+        for sp in reversed(paths):
+            sp_s = str(sp)
+            if sp_s not in sys.path:
+                sys.path.insert(0, sp_s)
+        yield
+    finally:
+        sys.path[:] = saved
 
 
 def ingest_cover_source(
@@ -386,9 +431,8 @@ def apply_stereo_studio_reverb_48k(dry_st_48k: torch.Tensor, wet_db: float = -18
 
 @torch.inference_mode()
 def _run_mel_roformer_ckpt(wav_44k: torch.Tensor, ckpt_path: Path, device: torch.device) -> torch.Tensor:
-    if str(COMFY_ROFORMER_DIR) not in sys.path:
-        sys.path.insert(0, str(COMFY_ROFORMER_DIR))
-    from model.mel_band_roformer import MelBandRoformer
+    with _scoped_sys_path(COMFY_ROFORMER_DIR):
+        from model.mel_band_roformer import MelBandRoformer
 
     cfg = dict(ROFORMER_1STEM_CFG)
     if device.type != "cuda":
@@ -438,10 +482,9 @@ def _run_mel_roformer_ckpt(wav_44k: torch.Tensor, ckpt_path: Path, device: torch
 @torch.inference_mode()
 def _run_bs_roformer_3stem(wav_44k: torch.Tensor, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     sep_pkg = str(YING_REPO / "accom_separation")
-    if sep_pkg not in sys.path:
-        sys.path.insert(0, sep_pkg)
-    from utils.model_utils import demix, load_start_checkpoint
-    from utils.settings import get_model_from_config
+    with _scoped_sys_path(sep_pkg):
+        from utils.model_utils import demix, load_start_checkpoint
+        from utils.settings import get_model_from_config
 
     class _SArgs:
         lora_checkpoint = None
@@ -633,10 +676,9 @@ def separate_or_load_stems_48k(
 def _restore_mp3_highband_apollo_44k(dry_mono_44k: np.ndarray, device: torch.device, crossover_hz: float = 11500.0) -> np.ndarray:
     if not APOLLO_CKPT.is_file():
         return dry_mono_44k
-    if str(APOLLO_DIR) not in sys.path:
-        sys.path.insert(0, str(APOLLO_DIR))
-    import inference as apollo_inf
-    import look2hear.models
+    with _scoped_sys_path(APOLLO_DIR):
+        import inference as apollo_inf
+        import look2hear.models
 
     stereo_t = torch.from_numpy(np.stack([dry_mono_44k, dry_mono_44k], axis=0)).unsqueeze(0)
     chunk_s, ov_s, pad_s = apollo_inf.resolve_chunking(12.0, 1.0, 0.5)
@@ -661,13 +703,31 @@ def ensure_svc_voice_ready(
     force_restore: bool = False,
     force_train: bool = False,
 ) -> dict[str, Any]:
+    with _scoped_ying_env(YING_REPO, SEED_VC_DIR):
+        return _ensure_svc_voice_ready_impl(
+            v_prof,
+            device,
+            ft_steps=ft_steps,
+            force_restore=force_restore,
+            force_train=force_train,
+        )
+
+
+def _ensure_svc_voice_ready_impl(
+    v_prof: VoiceProfileV2,
+    device: torch.device,
+    *,
+    ft_steps: int = 400,
+    force_restore: bool = False,
+    force_train: bool = False,
+) -> dict[str, Any]:
     """Restore `1..N` character reference files into a clean 44.1 kHz dataset + `studio_prompt_22s.wav` + `yingmusic_ft.pt`."""
     import librosa
     import torchaudio.compliance.kaldi as kaldi
     import torchaudio.functional as TAF
     import yaml
 
-    ckpts = _setup_ying_offline_env()
+    ckpts = _resolve_ying_checkpoints()
 
     def _resolve_hf(repo_id: str, model_filename: str = "pytorch_model.bin", config_filename: str | None = None):
         if "rmvpe.pt" in model_filename:
@@ -734,8 +794,6 @@ def ensure_svc_voice_ready(
 
         restored_mono = np.concatenate(restored_chunks) if restored_chunks else np.zeros(SVC_SR * 2, dtype=np.float32)
 
-        if str(YING_REPO) not in sys.path:
-            sys.path.insert(0, str(YING_REPO))
         import hf_utils as _hfu
         from modules.campplus.DTDNN import CAMPPlus
 
@@ -835,13 +893,7 @@ def ensure_svc_voice_ready(
     clean_dur = float(ds_meta.get("clean_duration_sec", 0.0))
     ft_ckpt = v_root / "yingmusic_ft.pt"
 
-    # Fine-tune dedicated single-speaker YingMusic-SVC when clean dataset >= 12s (prevents overfitting tiny 5s clips)
     if clean_dur >= 12.0 and ft_steps > 0 and (force_train or not ft_ckpt.is_file()):
-        for p in (str(SEED_VC_DIR), str(YING_REPO)):
-            if p in sys.path:
-                sys.path.remove(p)
-        sys.path.insert(0, str(SEED_VC_DIR))
-        sys.path.insert(0, str(YING_REPO))
         import data as _ying_data
         import hf_utils as _hfu
         import modules as _ying_modules
@@ -1031,10 +1083,39 @@ def _convert_stems_with_ying(
     ft_blend_alpha: float = 1.0,
     convert_backing: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    with _scoped_ying_env(YING_REPO):
+        return _convert_stems_with_ying_impl(
+            dry_lead_44k,
+            dry_back_44k,
+            prompt_wav=prompt_wav,
+            ckpt_path=ckpt_path,
+            semitone_shift=semitone_shift,
+            work_dir=work_dir,
+            device=device,
+            tag_prefix=tag_prefix,
+            diffusion_steps=diffusion_steps,
+            ft_blend_alpha=ft_blend_alpha,
+            convert_backing=convert_backing,
+        )
+
+
+def _convert_stems_with_ying_impl(
+    dry_lead_44k: torch.Tensor,
+    dry_back_44k: torch.Tensor,
+    prompt_wav: Path,
+    ckpt_path: Path,
+    semitone_shift: int,
+    work_dir: Path,
+    device: torch.device,
+    tag_prefix: str = "svc",
+    diffusion_steps: int = 80,
+    ft_blend_alpha: float = 1.0,
+    convert_backing: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
     import torchfcpe
     from .rvc_v2_48k import sanitize_singing_f0_hz
 
-    ckpts = _setup_ying_offline_env()
+    ckpts = _resolve_ying_checkpoints()
 
     def _resolve_hf(repo_id: str, model_filename: str = "pytorch_model.bin", config_filename: str | None = None):
         if "rmvpe.pt" in model_filename:
@@ -1054,126 +1135,123 @@ def _convert_stems_with_ying(
         c = hf_hub_download(repo_id=repo_id, filename=config_filename, cache_dir=str(HF_CACHE_DIR), local_files_only=True)
         return m, c
 
-    if str(YING_REPO) not in sys.path:
-        sys.path.insert(0, str(YING_REPO))
     import hf_utils as _hfu
     from modules.bigvgan import bigvgan as _bvg
 
-    if not getattr(_bvg.BigVGAN, "_studio_offline_patched", False):
-        _orig_fp = _bvg.BigVGAN._from_pretrained.__func__
-        _bvg.BigVGAN._from_pretrained = classmethod(
-            lambda cls, **kw: _orig_fp(
-                cls,
-                model_id=str(ckpts["bigvgan"]) if "bigvgan_v2_44khz_128band_512x" in str(kw.get("model_id", "")) else kw.get("model_id"),
-                proxies=kw.pop("proxies", None),
-                resume_download=kw.pop("resume_download", False),
-                **{k: v for k, v in kw.items() if k != "model_id"},
-            )
+    _orig_fp = getattr(_bvg.BigVGAN._from_pretrained, "__func__", _bvg.BigVGAN._from_pretrained)
+    _bvg.BigVGAN._from_pretrained = classmethod(
+        lambda cls, **kw: _orig_fp(
+            cls,
+            model_id=str(ckpts["bigvgan"]) if "bigvgan_v2_44khz_128band_512x" in str(kw.get("model_id", "")) else kw.get("model_id"),
+            proxies=kw.pop("proxies", None),
+            resume_download=kw.pop("resume_download", False),
+            **{k: v for k, v in kw.items() if k != "model_id"},
         )
-        _bvg.BigVGAN._studio_offline_patched = True
+    )
+    try:
+        _hfu.load_custom_model_from_hf = _resolve_hf
+        import modules.commons as _mcomm
+        import my_inference as _mi
 
-    _hfu.load_custom_model_from_hf = _resolve_hf
-    import modules.commons as _mcomm
-    import my_inference as _mi
+        _mcomm.load_custom_model_from_hf = _resolve_hf
+        _mi.load_custom_model_from_hf = _resolve_hf
 
-    _mcomm.load_custom_model_from_hf = _resolve_hf
-    _mi.load_custom_model_from_hf = _resolve_hf
-
-    class _LoadArgs:
-        checkpoint = str(YING_BASE_CKPT if ft_blend_alpha < 0.999 else ckpt_path)
-        config = str(YING_CFG_YAML)
-
-    bundle = list(_mi.load_models_api(_LoadArgs, device=device))
-    # Singing-safe weight-space blend (`0.35` on spoken voices preserves 65% of YingMusic-SVC singing vibrato/head-voice!)
-    if 0.01 < ft_blend_alpha < 0.999 and ckpt_path.resolve() != YING_BASE_CKPT.resolve():
-        ft_net = torch.load(str(ckpt_path), map_location="cpu", weights_only=True).get("net", {})
-        model_dict = bundle[0]
-        for sub_k, sub_sd in ft_net.items():
-            if sub_k in model_dict:
-                cur_sd = model_dict[sub_k].state_dict()
-                for pk, pv in sub_sd.items():
-                    if pk in cur_sd and cur_sd[pk].shape == pv.shape and cur_sd[pk].is_floating_point():
-                        cur_sd[pk].copy_((1.0 - ft_blend_alpha) * cur_sd[pk] + ft_blend_alpha * pv.to(cur_sd[pk].device, dtype=cur_sd[pk].dtype))
-
-    _patch_ying_continuous_f0_regulator(bundle[0]["length_regulator"])
-    orig_rmvpe_fn = bundle[2]
-    fcpe_model = torchfcpe.spawn_bundled_infer_model(device=str(device))
-
-    def _single_authority_rmvpe(wav_16k: torch.Tensor, thred: float = 0.03) -> np.ndarray:
-        f0_r = np.asarray(orig_rmvpe_fn(wav_16k, thred=thred), dtype=np.float32)
-        w_t = wav_16k.detach().float().to(device).view(1, -1, 1)
-        with torch.inference_mode():
-            f0_f = (
-                fcpe_model.infer(
-                    w_t,
-                    sr=16000,
-                    decoder_mode="local_argmax",
-                    threshold=0.006,
-                    f0_min=50.0,
-                    f0_max=1100.0,
-                    interp_uv=False,
-                    output_interp_target_length=len(f0_r),
-                )[0, :, 0]
-                .cpu()
-                .numpy()
-            )
-        return sanitize_singing_f0_hz(f0_r, f0_fcpe_fallback=f0_f, wav_16k=wav_16k.detach().cpu().numpy())
-
-    bundle[2] = _single_authority_rmvpe
-    bundle_t = tuple(bundle)
-
-    def _run_one(stem_44k: torch.Tensor, tag: str, cfg_rate: float) -> torch.Tensor:
-        work_dir.mkdir(parents=True, exist_ok=True)
-        mono_in = (0.5 * (stem_44k[0] + stem_44k[1])).numpy()
-        if float(np.sqrt(np.mean(mono_in * mono_in))) < 0.002:
-            return torch.zeros_like(stem_44k)
-        src_p = work_dir / f"{tag}_in.wav"
-        sf.write(str(src_p), mono_in, SVC_SR, subtype="PCM_24")
-        exp_dir = work_dir / f"out_{tag}"
-        shutil.rmtree(exp_dir, ignore_errors=True)
-
-        class _InfArgs:
-            source = str(src_p)
-            target = str(prompt_wav)
-            diffusion_steps = 80
-            checkpoint = ""
+        class _LoadArgs:
+            checkpoint = str(YING_BASE_CKPT if ft_blend_alpha < 0.999 else ckpt_path)
             config = str(YING_CFG_YAML)
-            expname = f"out_{tag}"
-            output = str(work_dir)
-            fp16 = True
-            length_adjust = 1.0
-            inference_cfg_rate = 0.70
-            f0_condition = True
-            semi_tone_shift = 0
 
-        _InfArgs.diffusion_steps = int(diffusion_steps)
-        _InfArgs.inference_cfg_rate = float(cfg_rate)
-        _InfArgs.semi_tone_shift = int(semitone_shift)
+        bundle = list(_mi.load_models_api(_LoadArgs, device=device))
+        if 0.01 < ft_blend_alpha < 0.999 and ckpt_path.resolve() != YING_BASE_CKPT.resolve():
+            ft_net = torch.load(str(ckpt_path), map_location="cpu", weights_only=True).get("net", {})
+            model_dict = bundle[0]
+            for sub_k, sub_sd in ft_net.items():
+                if sub_k in model_dict:
+                    cur_sd = model_dict[sub_k].state_dict()
+                    for pk, pv in sub_sd.items():
+                        if pk in cur_sd and cur_sd[pk].shape == pv.shape and cur_sd[pk].is_floating_point():
+                            cur_sd[pk].copy_((1.0 - ft_blend_alpha) * cur_sd[pk] + ft_blend_alpha * pv.to(cur_sd[pk].device, dtype=cur_sd[pk].dtype))
 
-        out_wav = _mi.run_inference(_InfArgs, bundle_t, device=device)
-        conv_np, _ = sf.read(str(out_wav), dtype="float32", always_2d=True)
-        conv_m = torch.from_numpy(conv_np.mean(axis=1).astype(np.float32))
-        n = stem_44k.shape[-1]
-        conv_m = F.pad(conv_m, (0, max(0, n - conv_m.shape[0])))[:n]
+        _patch_ying_continuous_f0_regulator(bundle[0]["length_regulator"])
+        orig_rmvpe_fn = bundle[2]
+        fcpe_model = torchfcpe.spawn_bundled_infer_model(device=str(device))
 
-        orig_m = torch.from_numpy(mono_in)
-        rms_in = float(torch.sqrt(orig_m.pow(2).mean() + 1e-12).item())
-        active = orig_m.pow(2) > (1e-3 * rms_in * rms_in)
-        if active.any():
-            ro = torch.sqrt(orig_m[active].pow(2).mean() + 1e-12)
-            rc = torch.sqrt(conv_m[active].pow(2).mean() + 1e-12)
-            conv_m = conv_m * (0.98 * ro / rc)
-        env = torch.sqrt(F.avg_pool1d(orig_m.pow(2)[None, None], kernel_size=2205, stride=441, padding=1102) + 1e-12)
-        gate = F.interpolate(torch.clamp(env / max(rms_in * 0.05, 1e-5), 0.0, 1.0), size=n, mode="linear", align_corners=False)[0, 0]
-        conv_m = conv_m * gate
-        return torch.stack([conv_m, conv_m], dim=0)
+        def _single_authority_rmvpe(wav_16k: torch.Tensor, thred: float = 0.03) -> np.ndarray:
+            f0_r = np.asarray(orig_rmvpe_fn(wav_16k, thred=thred), dtype=np.float32)
+            w_t = wav_16k.detach().float().to(device).view(1, -1, 1)
+            with torch.inference_mode():
+                f0_f = (
+                    fcpe_model.infer(
+                        w_t,
+                        sr=16000,
+                        decoder_mode="local_argmax",
+                        threshold=0.006,
+                        f0_min=50.0,
+                        f0_max=1100.0,
+                        interp_uv=False,
+                        output_interp_target_length=len(f0_r),
+                    )[0, :, 0]
+                    .cpu()
+                    .numpy()
+                )
+            return sanitize_singing_f0_hz(f0_r, f0_fcpe_fallback=f0_f, wav_16k=wav_16k.detach().cpu().numpy())
 
-    conv_lead = _run_one(dry_lead_44k, f"{tag_prefix}_lead", cfg_rate=0.68)
-    conv_back = _run_one(dry_back_44k, f"{tag_prefix}_back", cfg_rate=0.62) if convert_backing else torch.zeros_like(dry_back_44k)
-    del bundle_t, bundle, fcpe_model
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
-    return conv_lead, conv_back
+        bundle[2] = _single_authority_rmvpe
+        bundle_t = tuple(bundle)
+
+        def _run_one(stem_44k: torch.Tensor, tag: str, cfg_rate: float) -> torch.Tensor:
+            work_dir.mkdir(parents=True, exist_ok=True)
+            mono_in = (0.5 * (stem_44k[0] + stem_44k[1])).numpy()
+            if float(np.sqrt(np.mean(mono_in * mono_in))) < 0.002:
+                return torch.zeros_like(stem_44k)
+            src_p = work_dir / f"{tag}_in.wav"
+            sf.write(str(src_p), mono_in, SVC_SR, subtype="PCM_24")
+            exp_dir = work_dir / f"out_{tag}"
+            shutil.rmtree(exp_dir, ignore_errors=True)
+
+            class _InfArgs:
+                source = str(src_p)
+                target = str(prompt_wav)
+                diffusion_steps = 80
+                checkpoint = ""
+                config = str(YING_CFG_YAML)
+                expname = f"out_{tag}"
+                output = str(work_dir)
+                fp16 = True
+                length_adjust = 1.0
+                inference_cfg_rate = 0.70
+                f0_condition = True
+                semi_tone_shift = 0
+
+            _InfArgs.diffusion_steps = int(diffusion_steps)
+            _InfArgs.inference_cfg_rate = float(cfg_rate)
+            _InfArgs.semi_tone_shift = int(semitone_shift)
+
+            out_wav = _mi.run_inference(_InfArgs, bundle_t, device=device)
+            conv_np, _ = sf.read(str(out_wav), dtype="float32", always_2d=True)
+            conv_m = torch.from_numpy(conv_np.mean(axis=1).astype(np.float32))
+            n = stem_44k.shape[-1]
+            conv_m = F.pad(conv_m, (0, max(0, n - conv_m.shape[0])))[:n]
+
+            orig_m = torch.from_numpy(mono_in)
+            rms_in = float(torch.sqrt(orig_m.pow(2).mean() + 1e-12).item())
+            active = orig_m.pow(2) > (1e-3 * rms_in * rms_in)
+            if active.any():
+                ro = torch.sqrt(orig_m[active].pow(2).mean() + 1e-12)
+                rc = torch.sqrt(conv_m[active].pow(2).mean() + 1e-12)
+                conv_m = conv_m * (0.98 * ro / rc)
+            env = torch.sqrt(F.avg_pool1d(orig_m.pow(2)[None, None], kernel_size=2205, stride=441, padding=1102) + 1e-12)
+            gate = F.interpolate(torch.clamp(env / max(rms_in * 0.05, 1e-5), 0.0, 1.0), size=n, mode="linear", align_corners=False)[0, 0]
+            conv_m = conv_m * gate
+            return torch.stack([conv_m, conv_m], dim=0)
+
+        conv_lead = _run_one(dry_lead_44k, f"{tag_prefix}_lead", cfg_rate=0.68)
+        conv_back = _run_one(dry_back_44k, f"{tag_prefix}_back", cfg_rate=0.62) if convert_backing else torch.zeros_like(dry_back_44k)
+        del bundle_t, bundle, fcpe_model
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        return conv_lead, conv_back
+    finally:
+        _bvg.BigVGAN._from_pretrained = classmethod(_orig_fp)
 
 
 @torch.inference_mode()
@@ -1182,14 +1260,12 @@ def compute_campplus_speaker_similarity(vocal_44k_or_48k: np.ndarray | torch.Ten
     import torchaudio.compliance.kaldi as kaldi
     import torchaudio.functional as TAF
 
-    ckpts = _setup_ying_offline_env()
-    if str(YING_REPO) not in sys.path:
-        sys.path.insert(0, str(YING_REPO))
-    from modules.campplus.DTDNN import CAMPPlus
+    with _scoped_ying_env(YING_REPO) as ckpts:
+        from modules.campplus.DTDNN import CAMPPlus
 
-    camp = CAMPPlus(feat_dim=80, embedding_size=192)
-    camp.load_state_dict(torch.load(str(ckpts["campplus"]), map_location="cpu", weights_only=True))
-    camp.eval().to(device)
+        camp = CAMPPlus(feat_dim=80, embedding_size=192)
+        camp.load_state_dict(torch.load(str(ckpts["campplus"]), map_location="cpu", weights_only=True))
+        camp.eval().to(device)
 
     def _emb(arr_1d: np.ndarray, sr_a: int) -> torch.Tensor:
         # Pool top active voiced 4-second windows so silence between verses never dilutes speaker embedding
@@ -1227,53 +1303,59 @@ def compute_campplus_speaker_similarity(vocal_44k_or_48k: np.ndarray | torch.Ten
 
 
 def transcribe_vocal_lyrics_sections(vocal_path: Path, device_str: str = "cuda") -> str:
-    """Offline lyric transcription with `[Verse]` / `[Chorus]` section tags using local cached `whisper-small`."""
-    try:
-        from transformers import WhisperForConditionalGeneration, WhisperProcessor
+    """Offline lyric transcription with `[Verse]` / `[Chorus]` section tags using local Whisper."""
+    from transformers import WhisperForConditionalGeneration, WhisperProcessor
+    from .semantic_inverter_v2 import DEFAULT_WHISPER_REPO, resolve_hf_snapshot_offline
 
-        ckpts = _setup_ying_offline_env()
-        snap = ckpts["whisper"]
-        use_gpu = device_str == "cuda" and torch.cuda.is_available()
-        dev = torch.device("cuda" if use_gpu else "cpu")
-        dt = torch.float16 if use_gpu else torch.float32
-
-        wav, sr = sf.read(str(vocal_path), dtype="float32", always_2d=True)
-        mono = wav.mean(axis=1)
-        if sr != 16000:
-            g = math.gcd(sr, 16000)
-            mono = scipy.signal.resample_poly(mono, 16000 // g, sr // g).astype(np.float32)
-
-        proc = WhisperProcessor.from_pretrained(str(snap), local_files_only=True)
-        model = WhisperForConditionalGeneration.from_pretrained(str(snap), torch_dtype=dt, local_files_only=True).to(dev).eval()
-
-        win = 26 * 16000
-        sections: list[str] = []
-        sec_idx = 1
-        with torch.inference_mode():
-            for s in range(0, len(mono), win):
-                ch = mono[s : s + win]
-                if len(ch) < 16000:
-                    continue
-                rms = float(np.sqrt(np.mean(ch * ch) + 1e-12))
-                if rms < 0.005:
-                    continue
-                inp = proc(ch, sampling_rate=16000, return_tensors="pt").input_features.to(dev, dtype=dt)
-                ids = model.generate(inp, language="en", task="transcribe", max_new_tokens=96)
-                txt = proc.batch_decode(ids, skip_special_tokens=True)[0].strip()
-                if txt and len(txt) >= 4:
-                    tag = "[Chorus]" if (sec_idx % 2 == 0) else f"[Verse {(sec_idx + 1) // 2}]"
-                    # Break into natural ~8-word lyric lines for ACE's lyric tower
-                    words = txt.split()
-                    chunk_lines = [" ".join(words[i : i + 8]) for i in range(0, len(words), 8)]
-                    sections.append(f"{tag}\n" + "\n".join(chunk_lines))
-                    sec_idx += 1
-
-        del model, proc
-        if use_gpu:
-            torch.cuda.empty_cache()
-        return "\n\n".join(sections).strip() if sections else "[Instrumental]"
-    except Exception:
+    wav, sr = sf.read(str(vocal_path), dtype="float32", always_2d=True)
+    mono = wav.mean(axis=1)
+    if float(np.sqrt(np.mean(mono * mono) + 1e-12)) < 0.003:
         return "[Instrumental]"
+    if sr != 16000:
+        g = math.gcd(sr, 16000)
+        mono = scipy.signal.resample_poly(mono, 16000 // g, sr // g).astype(np.float32)
+
+    snap: Path | None = None
+    small_snaps = HF_CACHE_DIR / "models--openai--whisper-small" / "snapshots"
+    if small_snaps.is_dir():
+        cands = sorted(d for d in small_snaps.iterdir() if d.is_dir())
+        if cands:
+            snap = cands[-1]
+    if snap is None:
+        snap = resolve_hf_snapshot_offline(DEFAULT_WHISPER_REPO)
+
+    use_gpu = device_str == "cuda" and torch.cuda.is_available()
+    dev = torch.device("cuda" if use_gpu else "cpu")
+    dt = torch.float16 if use_gpu else torch.float32
+
+    proc = WhisperProcessor.from_pretrained(str(snap), local_files_only=True)
+    model = WhisperForConditionalGeneration.from_pretrained(str(snap), torch_dtype=dt, local_files_only=True).to(dev).eval()
+
+    win = 26 * 16000
+    sections: list[str] = []
+    sec_idx = 1
+    with torch.inference_mode():
+        for s in range(0, len(mono), win):
+            ch = mono[s : s + win]
+            if len(ch) < 16000:
+                continue
+            rms = float(np.sqrt(np.mean(ch * ch) + 1e-12))
+            if rms < 0.005:
+                continue
+            inp = proc(ch, sampling_rate=16000, return_tensors="pt").input_features.to(dev, dtype=dt)
+            ids = model.generate(inp, language="en", task="transcribe", max_new_tokens=96)
+            txt = proc.batch_decode(ids, skip_special_tokens=True)[0].strip()
+            if txt and len(txt) >= 4:
+                tag = "[Chorus]" if (sec_idx % 2 == 0) else f"[Verse {(sec_idx + 1) // 2}]"
+                words = txt.split()
+                chunk_lines = [" ".join(words[i : i + 8]) for i in range(0, len(words), 8)]
+                sections.append(f"{tag}\n" + "\n".join(chunk_lines))
+                sec_idx += 1
+
+    del model, proc
+    if use_gpu:
+        torch.cuda.empty_cache()
+    return "\n\n".join(sections).strip() if sections else "[Instrumental]"
 
 
 def _assess_backing_stem_quality(dry_lead_44k: torch.Tensor, dry_back_44k: torch.Tensor) -> dict[str, Any]:
@@ -1735,7 +1817,10 @@ def reroll_vocal_region_fast(
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     stem_c = Path(state["stem_cache_dir"])
-    dry_lead_44k = torch.from_numpy(sf.read(str(stem_c / "dry_lead_44k.flac"), dtype="float32", always_2d=True)[0].T.copy())
+    lead_stem_p = stem_c / "dry_lead_44k.wav"
+    if not lead_stem_p.is_file():
+        lead_stem_p = stem_c / "dry_lead_44k.flac"
+    dry_lead_44k = torch.from_numpy(sf.read(str(lead_stem_p), dtype="float32", always_2d=True)[0].T.copy())
     conv_lead_48k = torch.from_numpy(sf.read(str(mc / "conv_lead_48k.flac"), dtype="float32", always_2d=True)[0].T.copy())
     tot_s = conv_lead_48k.shape[-1] / float(SAMPLE_RATE)
 

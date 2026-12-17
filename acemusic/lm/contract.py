@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 from typing import Any, Protocol
 
@@ -69,19 +70,21 @@ def prepare_user_prompt(caption: str, lyrics: str, *, strict: bool = False) -> s
     normalized_lyrics = lyrics.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     normalized_lyrics = "\n".join(line.strip() for line in normalized_lyrics.splitlines())
     if is_instrumental_lyric(normalized_lyrics):
-        # Preserve bracketed section timeline in caption before normalizing lyrics to [Instrumental]
-        headers = [
-            ln
-            for ln in normalized_lyrics.splitlines()
-            if ln and ln.casefold() != "[instrumental]" and not re.fullmatch(r"\[\s*\*\s*\]", ln)
-        ]
-        if headers and "sections:" not in caption.casefold():
-            caption = f"{caption.rstrip('. ')}. Sections: {' -> '.join(headers)}"
+        if os.environ.get("ACEMUSIC_APPEND_SECTIONS") == "1":
+            headers = [
+                ln
+                for ln in normalized_lyrics.splitlines()
+                if ln and ln.casefold() != "[instrumental]" and not re.fullmatch(r"\[\s*\*\s*\]", ln)
+            ]
+            if headers and "sections:" not in caption.casefold():
+                caption = f"{caption.rstrip('. ')}. Sections: {' -> '.join(headers)}"
         normalized_lyrics = "[Instrumental]"
     prompt = f"# Caption\n{caption}\n\n# Lyric\n{normalized_lyrics}\n"
     if strict and len(prompt) > 4096:
         raise ValueError("The description and lyrics must fit 4096 characters with their headings")
-    return prompt
+    if os.environ.get("ACEMUSIC_UNLIMITED_TEXT") == "1":
+        return prompt
+    return prompt[:4096]
 
 
 def plan_language_text(language: str) -> str:

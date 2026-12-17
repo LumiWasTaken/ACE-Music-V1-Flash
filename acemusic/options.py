@@ -2,6 +2,7 @@
 """Generation options of one request, as the command line, the service and saved songs hold them."""
 
 import math
+import os
 import re
 import secrets
 
@@ -86,6 +87,10 @@ def validate_options(values: dict) -> dict:
     }
     if not out["caption"]:
         raise ValueError("caption is required")
+    if os.environ.get("ACEMUSIC_UNLIMITED_TEXT") != "1":
+        for field_name in ("caption", "lyrics"):
+            if len(out[field_name]) > 4096:
+                raise ValueError(f"{field_name} must fit 4096 characters")
     for name in ("duration", "max_duration"):
         value = values.get(name)
         if value is None or value == "":
@@ -102,14 +107,17 @@ def validate_options(values: dict) -> dict:
     out["bpm"] = None if bpm is None or bpm == "" else float(bpm)
     if out["bpm"] is not None and not 0.08 <= out["bpm"] <= 300:
         raise ValueError("bpm must be finite and between 0.08 and 300")
-    for name in ("keyscale", "timesignature", "language"):
+    for name in ("keyscale", "timesignature"):
         out[name] = str(values.get(name) or "").strip() or None
         # Each override is placed on one line of the model's plan.
         if out[name] and re.search(r"[\r\n]|</?think>|<\|[^|]*\|>", out[name]):
             raise ValueError(f"{name} must be a single value without model markers")
     # The plan's vocal language, a code such as "en". Only kept when given, like plan_caption.
-    language = str(values.get("language") or "").strip().lower()
-    if language:
+    raw_language = str(values.get("language") or "").strip()
+    if raw_language:
+        if re.search(r"[\r\n]|</?think>|<\|[^|]*\|>", raw_language):
+            raise ValueError("language must be a single value without model markers")
+        language = raw_language.lower()
         if not re.fullmatch(r"[a-z]{2,3}", language):
             raise ValueError("language must be a code such as en or ko")
         out["language"] = language
@@ -164,9 +172,28 @@ def validate_options(values: dict) -> dict:
     if not 1 <= out["cfg_scale"] <= 20:
         raise ValueError("DiT guidance scale must be between 1 and 20")
     raw_shift = values.get("shift")
-    out["shift"] = None if raw_shift in (None, "") else float(raw_shift)
-    if out["shift"] is not None and not 0.1 <= out["shift"] <= 5.0:
-        raise ValueError("DiT shift must be between 0.1 and 5.0")
+    if raw_shift not in (None, ""):
+        shift_val = float(raw_shift)
+        if not 0.1 <= shift_val <= 5.0:
+            raise ValueError("DiT shift must be between 0.1 and 5.0")
+        out["shift"] = shift_val
+    if "enable_refiner" in values and values.get("enable_refiner") is not None:
+        if not isinstance(values["enable_refiner"], bool):
+            raise ValueError("enable_refiner must be true or false")
+        out["enable_refiner"] = values["enable_refiner"]
+    raw_static_gate = values.get("static_gate")
+    if raw_static_gate not in (None, ""):
+        gate_val = float(raw_static_gate)
+        if not math.isfinite(gate_val) or not 0.0 <= gate_val <= 1.0:
+            raise ValueError("static_gate must be between 0 and 1")
+        if gate_val > 0.0:
+            out["static_gate"] = gate_val
+    raw_qc_retries = values.get("qc_retries")
+    if raw_qc_retries not in (None, ""):
+        retries_val = float(raw_qc_retries)
+        if not retries_val.is_integer() or not 0 <= int(retries_val) <= 8:
+            raise ValueError("qc_retries must be a whole number from 0 to 8")
+        out["qc_retries"] = int(retries_val)
     out["sampling"] = validate_sampling(values)
     # A given musical score (ABC), for a cover: the language model writes its plan, then takes
     # this score in place of writing one, and goes on to the music tokens.

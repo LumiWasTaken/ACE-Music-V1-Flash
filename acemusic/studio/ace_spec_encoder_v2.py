@@ -403,9 +403,20 @@ class AceSpecEncoderV2(nn.Module):
         from torch.nn.utils.parametrize import remove_parametrizations
 
         dev = torch.device(device)
-        with safe_open(str(ckpt_path), framework="pt", device="cpu") as f:
+        p = Path(ckpt_path)
+        if p.is_dir():
+            sf_p = p / "spec_encoder_4096.safetensors"
+            if not sf_p.is_file():
+                sf_p = p / "ace_spec_encoder_v2.safetensors"
+            cfg_p = p / "spec_encoder_config.json"
+        else:
+            sf_p = p
+            cfg_p = p.with_name("spec_encoder_config.json")
+        ext_cfg = json.loads(cfg_p.read_text(encoding="utf-8")) if cfg_p.is_file() else {}
+        with safe_open(str(sf_p), framework="pt", device="cpu") as f:
             meta = f.metadata() or {}
-            cfg = json.loads(meta["ace_spec_encoder_config"]) if "ace_spec_encoder_config" in meta else {}
+            meta_cfg = json.loads(meta["ace_spec_encoder_config"]) if "ace_spec_encoder_config" in meta else {}
+            cfg = {**meta_cfg, **ext_cfg}
             sd = {k: f.get_tensor(k) for k in f.keys()}
         model = cls(
             latent_dim=int(cfg.get("latent_dim", 128)),
@@ -692,13 +703,16 @@ class AceSpecEncoderV2(nn.Module):
         return torch.stack(outs, dim=0)
 
     @torch.inference_mode()
-    def encode(self, wav_stereo: torch.Tensor, *, spec_decoder: nn.Module | None = None) -> torch.Tensor:
-        """Encode `[B, 2, N]` 48 kHz stereo audio to `[B, 128, T_25hz]`; runs closed-loop `residual_corrector` if `spec_decoder` is provided."""
-        dev = next(self.parameters()).device
+    def encode(
+        self,
+        wav_stereo: torch.Tensor,
+        *,
+        spec_decoder: nn.Module | None = None,
+        window_frames: int = 128,
+        stride_frames: int = 96,
+    ) -> torch.Tensor:
+        """Encode `[B, 2, N]` 48 kHz stereo audio to `[B, 128, T_25hz]` using unified peak protection and overlap tiling."""
         w = wav_stereo.unsqueeze(0) if wav_stereo.ndim == 2 else wav_stereo
-        if w.shape[-1] > 160 * self.SAMPLES_PER_LATENT:
-            return self.encode_full_song_overlap(w, spec_decoder=spec_decoder)
-        with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
-            z0, z1 = self.forward_dual_stage(w.to(dev), spec_decoder=spec_decoder)
-        out = z1 if spec_decoder is not None else z0
-        return out.float().to(wav_stereo.device)
+        return self.encode_full_song_overlap(
+            w, spec_decoder=spec_decoder, window_frames=window_frames, stride_frames=stride_frames
+        )

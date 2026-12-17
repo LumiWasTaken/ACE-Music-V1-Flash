@@ -1078,18 +1078,28 @@ def is_reference_already_studio_clean(wav_48k_2xL: np.ndarray) -> tuple[bool, di
 
 
 def prepare_clean_48k_voice_Mono(v_prof: VoiceProfileV2, device: torch.device, out_wav_48k: Path) -> dict[str, Any]:
-    """Smart reference ingest: bypass destructive RoFormer on clean OR non-human/animal audio; separate ONLY noisy human BGM!"""
+    """Smart reference ingest: prefer VAD/subtitle-enrolled clean_ref_48k_wav; separate ONLY noisy human BGM."""
     archetype = getattr(v_prof, "voice_archetype", "human")
-    src_files = [Path(p) for p in v_prof.source_paths if Path(p).is_file()] or [Path(v_prof.clean_ref_48k_wav)]
-    if archetype == "animal_nonphonetic" and Path(v_prof.clean_ref_48k_wav).is_file():
-        # VoiceBankV2 already assembled clean active tiled loops for animal calls—never pass through human BS-RoFormer!
-        wav_48k = decode_audio_48k_stereo(Path(v_prof.clean_ref_48k_wav))
-        mono = (0.5 * (wav_48k[0] + wav_48k[1])).astype(np.float32)
-        sos = scipy.signal.butter(2, 65.0, btype="highpass", fs=SAMPLE_RATE, output="sos")
-        mono = scipy.signal.sosfiltfilt(sos, mono).astype(np.float32)
-        out_wav_48k.parent.mkdir(parents=True, exist_ok=True)
-        sf.write(str(out_wav_48k), mono, SAMPLE_RATE, subtype="PCM_24")
-        return {"num_sources": len(src_files), "bypassed_destructive_cleanup": True, "raw_duration_sec": round(len(mono) / SAMPLE_RATE, 2)}
+    enrolled_ref = Path(v_prof.clean_ref_48k_wav) if getattr(v_prof, "clean_ref_48k_wav", "") else None
+    src_files = [Path(p) for p in v_prof.source_paths if Path(p).is_file()]
+    if enrolled_ref is not None and enrolled_ref.is_file():
+        wav_48k = decode_audio_48k_stereo(enrolled_ref)
+        clean_enr, _ = is_reference_already_studio_clean(wav_48k)
+        if clean_enr or archetype in ("animal_nonphonetic", "creature_phonetic"):
+            mono = (0.5 * (wav_48k[0] + wav_48k[1])).astype(np.float32)
+            sos = scipy.signal.butter(2, (65.0 if archetype == "animal_nonphonetic" else 45.0), btype="highpass", fs=SAMPLE_RATE, output="sos")
+            mono = scipy.signal.sosfiltfilt(sos, mono).astype(np.float32)
+            out_wav_48k.parent.mkdir(parents=True, exist_ok=True)
+            sf.write(str(out_wav_48k), mono, SAMPLE_RATE, subtype="PCM_24")
+            return {
+                "num_sources": max(1, len(src_files)),
+                "used_enrolled_segments": True,
+                "bypassed_destructive_cleanup": True,
+                "raw_duration_sec": round(len(mono) / SAMPLE_RATE, 2),
+            }
+        src_files = [enrolled_ref]
+    elif not src_files and enrolled_ref is not None:
+        src_files = [enrolled_ref]
 
     pieces: list[np.ndarray] = []
     clean_flags: list[bool] = []
@@ -1149,10 +1159,7 @@ def prepare_clean_48k_voice_Mono(v_prof: VoiceProfileV2, device: torch.device, o
 
 
 def _load_rmvpe(rmvpe_path: Path, device: torch.device):
-    ying_repo = studio_models_dir() / "yingmusic_svc" / "repo"
-    if str(ying_repo) not in sys.path:
-        sys.path.insert(0, str(ying_repo))
-    from modules.rmvpe import RMVPE
+    from .rmvpe import RMVPE
 
     return RMVPE(str(rmvpe_path), is_half=False, device=device)
 
@@ -1397,12 +1404,14 @@ def ensure_rvc_v2_voice_trained(
     slice_sec = float(segment_frames * HOP_LENGTH) / float(SAMPLE_RATE)  # 0.36s
     corpus_sec = max(8.0, float(sum(int(it["wave"].numel()) for it in cached_items)) / float(SAMPLE_RATE))
     audio_per_step_sec = float(batch_size) * slice_sec
+    req_steps = max(1, int(total_steps))
     if is_animal:
         target_audio_epochs = 20.0
-        eff_steps = max(200, min(320, int(round(target_audio_epochs * corpus_sec / audio_per_step_sec))))
+        auto_steps = max(200, min(320, int(round(target_audio_epochs * corpus_sec / audio_per_step_sec))))
     else:
         target_audio_epochs = 13.5
-        eff_steps = max(240, min(max(int(total_steps), 600), int(round(target_audio_epochs * corpus_sec / audio_per_step_sec))))
+        auto_steps = max(240, min(600, int(round(target_audio_epochs * corpus_sec / audio_per_step_sec))))
+    eff_steps = req_steps if int(total_steps) != 550 else auto_steps
     real_audio_epochs = (eff_steps * audio_per_step_sec) / corpus_sec
 
     sched_g = torch.optim.lr_scheduler.CosineAnnealingLR(opt_g, T_max=max(1, eff_steps), eta_min=1.5e-5)
@@ -1672,6 +1681,8 @@ def convert_vocal_stem_rvc_v2_48k(
         ck = torch.load(str(ckpt_p), map_location="cpu", weights_only=True)
         raw_w = ck["weight"] if isinstance(ck, dict) and "weight" in ck else ck
     net_g = SynthesizerTrnMs768NSFsid(segment_size=36, sr=SAMPLE_RATE)
+    if not any(k.startswith("enc_q.") for k in raw_w) and hasattr(net_g, "enc_q"):
+        del net_g.enc_q
     net_g.load_state_dict({k: v.float() for k, v in raw_w.items()}, strict=True)
     net_g = net_g.eval().to(device)
 

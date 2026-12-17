@@ -476,9 +476,9 @@ class Session:
         if tokenizer is None:
             try:
                 from transformers import AutoTokenizer
-                from .studio.paths import models_root
+                from .studio.paths import models_root, resolve_lm_dir
 
-                lm_tok_dir = models_root() / "lm"
+                lm_tok_dir = resolve_lm_dir() or (models_root() / "lm")
                 if (lm_tok_dir / "tokenizer.json").is_file():
                     tokenizer = AutoTokenizer.from_pretrained(str(lm_tok_dir), local_files_only=True)
                     m0 = tokenizer.convert_tokens_to_ids("<|00000|>")

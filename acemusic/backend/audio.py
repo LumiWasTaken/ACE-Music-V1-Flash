@@ -96,6 +96,8 @@ def audio_handler(dit, decoder, *, backend, to_array, to_numpy, measure=None):
         start = request.get("pcm_start", 0)
         if request.get("first_piece"):
             audio = next(decoder.iter_pcm(latent, start_sample=start))
+        elif backend == "pytorch" and "enable_refiner" in request:
+            audio = decoder.decode(latent, start_sample=start, enable_refiner=request.get("enable_refiner"))
         else:
             audio = decoder.decode(latent, start_sample=start)
         pcm = to_numpy(audio)

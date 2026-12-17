@@ -363,7 +363,10 @@ class AceMusicFlashDiT:
         self.vocal_lora = None
         adapter_env = os.environ.get("ACEMUSIC_VOCAL_ADAPTER_DIR", "").strip()
         if adapter_env and Path(adapter_env).exists():
-            self.load_vocal_adapter(adapter_env)
+            log.warning(
+                "ACEMUSIC_VOCAL_ADAPTER_DIR ({}) ignored: in-DiT vocal adapter is not enabled in this release",
+                adapter_env,
+            )
         # TorchInductor only with ACEMUSIC_COMPILE=1 (compiled.py): the audio decoder
         # compiles by default, but prompt, lyrics and window lengths differ from song to
         # song, so here each new sequence length would cost a compile of its own.
@@ -503,15 +506,19 @@ class AceMusicFlashDiT:
                 phases[label] = round(perf_counter() - began, 4)
             return perf_counter()
 
-        for name, text in zip(("prompt", "lyric"), texts):
+        unlimited_text = os.environ.get("ACEMUSIC_UNLIMITED_TEXT") == "1"
+        for name, text, limit in zip(("prompt", "lyric"), texts, (512, 2048)):
             cache = self.text_cache[name]
             hits[name] = text in cache
             if not hits[name]:
                 began = perf_counter()
                 embed, tower = self.encoders[name]
-                ids = self.tokenizer(
-                    text, add_special_tokens=False, truncation=False, return_tensors="pt"
-                ).input_ids.to(embed.weight.device)
+                tok_kwargs = (
+                    dict(add_special_tokens=False, truncation=False, return_tensors="pt")
+                    if unlimited_text
+                    else dict(add_special_tokens=False, truncation=True, max_length=limit, return_tensors="pt")
+                )
+                ids = self.tokenizer(text, **tok_kwargs).input_ids.to(embed.weight.device)
                 began = mark(f"{name}_tokenize", began)
                 if profile and name in self._residents:
                     # Read one element per 4 KiB page of the host copy: page-in cost alone.
@@ -631,7 +638,7 @@ class AceMusicFlashDiT:
             clean_anchor[:frames] = ctx_lat
             chunk_mask = gen_mask.long()
             valid = gen_mask[:, None].float()
-        elif locked > 0 and redo == 0:
+        elif locked > 0 and redo == 0 and os.environ.get("ACEMUSIC_CLEAN_RETAKE") == "1":
             gen_mask = mask.clone()
             gen_mask[:locked] = False
             source = source.clone()

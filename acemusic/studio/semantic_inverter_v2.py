@@ -256,7 +256,7 @@ def resolve_hf_snapshot_offline(
     repo_id_or_path: str | Path,
     cache_root: Path = HF_HUB_CACHE_ROOT,
 ) -> Path:
-    """Resolve a HuggingFace model snapshot strictly from local disk (`local_files_only=True`)."""
+    """Resolve a Hugging Face model snapshot from local cache, downloading when online if missing."""
     p = Path(repo_id_or_path)
     if p.is_dir():
         return p
@@ -273,7 +273,8 @@ def resolve_hf_snapshot_offline(
             return snaps[-1]
     from huggingface_hub import snapshot_download
 
-    return Path(snapshot_download(repo_id=str(repo_id_or_path), cache_dir=str(cache_root), local_files_only=True))
+    offline_only = os.environ.get("HF_HUB_OFFLINE", "0") == "1"
+    return Path(snapshot_download(repo_id=str(repo_id_or_path), cache_dir=str(cache_root), local_files_only=offline_only))
 
 
 class _MuQRes2DBlock(nn.Module):
@@ -1286,29 +1287,49 @@ class AceSemanticTokenizerV2(nn.Module):
             skip_checkpoint_init=True,
         )
         loaded = load_file(str(st_path), device="cpu")
-        if "upstream_lm_embed_sha256_16" in cfg and "e_lm_music" in loaded:
+        expected_sha = cfg.get("upstream_lm_embed_sha256") or cfg.get("upstream_lm_embed_sha256_16")
+        if expected_sha and "e_lm_music" in loaded:
             import hashlib
             import warnings
-            from .paths import models_root
+            from .paths import resolve_lm_dir
 
-            lm_sf = models_root() / "lm" / "model.safetensors"
-            if lm_sf.is_file():
+            lm_dir = resolve_lm_dir()
+            lm_sf = (lm_dir / "model.safetensors") if lm_dir is not None else None
+            if lm_sf is not None and lm_sf.is_file():
                 try:
                     from safetensors import safe_open
 
                     with safe_open(str(lm_sf), framework="pt", device="cpu") as f_lm:
-                        if "model.embed_tokens.weight" in f_lm.keys():
-                            sl = f_lm.get_slice("model.embed_tokens.weight")[MUSIC_ID_OFFSET : MUSIC_ID_OFFSET + MUSIC_VOCAB_SIZE]
-                            cur_h = hashlib.sha256(sl.to(torch.bfloat16).contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()[:16]
-                            if cur_h != cfg["upstream_lm_embed_sha256_16"]:
-                                warnings.warn(
-                                    f"Local ACE-Music-V1-Flash lm/model.safetensors music embedding digest ({cur_h}) differs from "
-                                    f"the revision semantic_tokenizer_25hz was trained against ({cfg['upstream_lm_embed_sha256_16']}).",
-                                    RuntimeWarning,
-                                    stacklevel=2,
+                        keys_lm = set(f_lm.keys())
+                        ek = next(
+                            (
+                                k
+                                for k in (
+                                    "model.language_model.embed_tokens.weight",
+                                    "model.embed_tokens.weight",
+                                    "embed_tokens.weight",
                                 )
-                except Exception:
-                    pass
+                                if k in keys_lm
+                            ),
+                            None,
+                        )
+                        if ek is not None:
+                            sl = f_lm.get_slice(ek)
+                            if sl.get_shape()[0] >= MUSIC_ID_OFFSET + MUSIC_VOCAB_SIZE:
+                                emb_sl = sl[MUSIC_ID_OFFSET : MUSIC_ID_OFFSET + MUSIC_VOCAB_SIZE]
+                                full_h = hashlib.sha256(
+                                    emb_sl.to(torch.bfloat16).contiguous().view(torch.uint8).numpy().tobytes()
+                                ).hexdigest()
+                                cmp_h = full_h[: len(expected_sha)]
+                                if cmp_h != expected_sha:
+                                    warnings.warn(
+                                        f"Local ACE-Music-V1-Flash LM music embedding digest ({cmp_h}) differs from "
+                                        f"expected ({expected_sha}).",
+                                        RuntimeWarning,
+                                        stacklevel=2,
+                                    )
+                except Exception as exc:
+                    warnings.warn(f"Failed verifying LM music embedding digest at {lm_sf}: {exc}", RuntimeWarning, stacklevel=2)
         missing, unexpected = model.load_state_dict(loaded, strict=False)
         bad_missing = [k for k in missing if not k.startswith(("muq_backbone.", "whisper_backbone.", "stub_frontend."))]
         if bad_missing or unexpected:
