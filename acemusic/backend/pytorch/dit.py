@@ -1,3 +1,4 @@
+# Notice of Modification: Modified from upstream ACE-Music/ACE-Music-V1-Flash for ACE-Music-Studio (2026).
 """Run the DiT with the release weights and its flow sampler."""
 
 from collections import OrderedDict
@@ -52,7 +53,7 @@ def map_tensors(path):
     dtypes = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32, "I64": torch.int64}
     tensors = {}
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)  # the mapping is read-only by design
+        warnings.simplefilter("ignore", UserWarning)
         for name, entry in header.items():
             begin, end = (8 + length + offset for offset in entry["data_offsets"])
             dtype = dtypes[entry["dtype"]]
@@ -63,6 +64,171 @@ def map_tensors(path):
             data = np.memmap(path, dtype=np.uint8, mode="r", offset=begin, shape=(end - begin,))
             tensors[name] = torch.from_numpy(data).view(dtype).reshape(entry["shape"])
     return tensors
+
+
+def _beta_bell_weight(
+    raw_t: float, peak_t: float = 0.55, t_min: float = 0.10, t_max: float = 0.86, conc: float = 2.5
+) -> float:
+    """Exact mode-aligned Beta kernel in (t_min, t_max): unique peak == 1.0 at raw_t == peak_t (zero flat-top clipping)."""
+    if raw_t <= t_min or raw_t >= t_max:
+        return 0.0
+    u = (raw_t - t_min) / (t_max - t_min)
+    u_p = min(0.92, max(0.08, (peak_t - t_min) / (t_max - t_min)))
+    a = conc * u_p
+    b = conc * (1.0 - u_p)
+    val = (u / u_p) ** a * ((1.0 - u) / (1.0 - u_p)) ** b
+    return float(min(1.0, max(0.0, val)))
+
+
+def project_triple_gram_schmidt_one_sided(
+    d_lyric: torch.Tensor,
+    d_spk: torch.Tensor,
+    d_style: torch.Tensor,
+    eps: float = 1e-8,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Hierarchical one-sided Gram-Schmidt projection (`Lyric > Speaker > Style`).
+
+    Guarantees zero destructive cancellation across all three conditioning axes:
+      - ``<d_spk_orth, d_lyric_orth> >= 0``
+      - ``<d_style_orth, d_lyric_orth> >= 0``
+      - ``<d_style_orth, d_spk_orth> >= 0``
+    """
+    orig_dtype = d_lyric.dtype
+    dl = d_lyric.double()
+    ds = d_spk.double()
+    dst = d_style.double()
+
+    n_lyr = torch.linalg.vector_norm(dl, dim=-1, keepdim=True)
+    u_1 = torch.where(n_lyr > eps, dl / n_lyr.clamp_min(eps), torch.zeros_like(dl))
+
+    dot_spk_1 = torch.sum(ds * u_1, dim=-1, keepdim=True)
+    ds_orth = ds - torch.clamp(dot_spk_1, max=0.0) * u_1
+
+    # Orthonormalize second basis vector u_2 perpendicular to u_1 so sequential projections commute cleanly
+    e_2 = ds_orth - torch.sum(ds_orth * u_1, dim=-1, keepdim=True) * u_1
+    n_2 = torch.linalg.vector_norm(e_2, dim=-1, keepdim=True)
+    u_2 = torch.where(n_2 > eps, e_2 / n_2.clamp_min(eps), torch.zeros_like(e_2))
+
+    dst_1 = dst - torch.clamp(torch.sum(dst * u_1, dim=-1, keepdim=True), max=0.0) * u_1
+    dst_orth = dst_1 - torch.clamp(torch.sum(dst_1 * u_2, dim=-1, keepdim=True), max=0.0) * u_2
+    return dl.to(orig_dtype), ds_orth.to(orig_dtype), dst_orth.to(orig_dtype)
+
+
+def _apply_apg_tail(
+    state: torch.Tensor,
+    x0_c: torch.Tensor,
+    dx0: torch.Tensor,
+    raw_t: float,
+    previous: torch.Tensor,
+    valid: torch.Tensor,
+    momentum_beta: float,
+    eta: float,
+    scale: float,
+    tau: float = 1.25,
+    w_high: float = 1.25,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if w_high != 1.0 and dx0.shape[0] >= 3:
+        pad = torch.cat((dx0[:1], dx0, dx0[-1:]), dim=0)
+        low = 0.25 * pad[:-2] + 0.5 * pad[1:-1] + 0.25 * pad[2:]
+        dx0 = low + w_high * (dx0 - low)
+    m = (dx0 + momentum_beta * previous) * valid
+    norm = torch.linalg.vector_norm(m, dim=-1, keepdim=True)
+    m_capped = m * torch.clamp(tau / (norm + 1e-8), max=1.0)
+    u_c = x0_c / (torch.linalg.vector_norm(x0_c, dim=-1, keepdim=True) + 1e-8)
+    parallel = torch.sum(m_capped * u_c, dim=-1, keepdim=True) * u_c
+    orthogonal = m_capped - parallel
+    x0_guided = x0_c + (scale - 1.0) * (orthogonal + eta * parallel)
+    v_guided = (state - x0_guided) / max(raw_t, 1e-5)
+    return v_guided * valid, m
+
+
+def _dual_orth_apg_x0(
+    state, v_cond, v_style_only, v_uncond, raw_t, previous, valid, momentum_beta, eta, scale, tau=1.25, w_high=1.25
+):
+    """3-pass dual orthogonalized x0-APG.
+
+    Prevents dense style guidance (`d_style = x0_{prm,0} - x0_{0,0}`) from destructively
+    canceling lyric conditioning (`d_lyric = x0_{prm,lyr} - x0_{prm,0}`) via one-sided
+    Gram-Schmidt projection over in-distribution condition triples.
+    """
+    x0_c = (state - raw_t * v_cond) * valid
+    x0_u = (state - raw_t * v_uncond) * valid
+    if v_style_only is not None:
+        x0_s = (state - raw_t * v_style_only) * valid
+        d_style = x0_s - x0_u
+        d_lyric = x0_c - x0_s
+        u_lyr = d_lyric / (torch.linalg.vector_norm(d_lyric, dim=-1, keepdim=True) + 1e-8)
+        dot_sl = torch.sum(d_style * u_lyr, dim=-1, keepdim=True)
+        # Remove only destructive negative projection of style onto lyric!
+        d_style_orth = d_style - torch.clamp(dot_sl, max=0.0) * u_lyr
+        w_sty = _beta_bell_weight(raw_t, peak_t=0.55)
+        w_lyr = _beta_bell_weight(raw_t, peak_t=0.38)
+        dx0 = w_sty * d_style_orth + w_lyr * 1.15 * d_lyric
+    else:
+        dx0 = _beta_bell_weight(raw_t, peak_t=0.52) * (x0_c - x0_u)
+
+    return _apply_apg_tail(state, x0_c, dx0, raw_t, previous, valid, momentum_beta, eta, scale, tau=tau, w_high=w_high)
+
+
+def _triple_orth_apg_x0(
+    state: torch.Tensor,
+    v_cond: torch.Tensor,
+    v_style_vocal: torch.Tensor,
+    v_style_only: torch.Tensor,
+    v_uncond: torch.Tensor,
+    raw_t: float,
+    previous: torch.Tensor,
+    valid: torch.Tensor,
+    momentum_beta: float,
+    eta: float,
+    scale: float,
+    vocal_scale: float = 1.15,
+    lyric_scale: float = 1.15,
+    tau: float = 1.25,
+    w_high: float = 1.25,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """4-Branch Triple One-Sided Gram-Schmidt `x0-APG` (`Lyric > Speaker > Style`).
+
+    Branches (`V = 8` on all 4 branches so `audio_start` RoPE never shifts):
+      - `v_uncond`      : `(p_null, l_null, v_null)`
+      - `v_style_only`  : `(prompt, l_null, v_null)`
+      - `v_style_vocal` : `(prompt, l_null, v_ref)`
+      - `v_cond`        : `(prompt, lyric,  v_ref)`
+    """
+    x0_000 = (state - raw_t * v_uncond) * valid
+    x0_100 = (state - raw_t * v_style_only) * valid
+    x0_110 = (state - raw_t * v_style_vocal) * valid
+    x0_111 = (state - raw_t * v_cond) * valid
+
+    d_style = x0_100 - x0_000
+    d_spk = x0_110 - x0_100
+    d_lyric = x0_111 - x0_110
+
+    d_lyric_orth, d_spk_orth, d_style_orth = project_triple_gram_schmidt_one_sided(d_lyric, d_spk, d_style)
+    w_sty = _beta_bell_weight(raw_t, peak_t=0.55)
+    w_spk = _beta_bell_weight(raw_t, peak_t=0.46)
+    w_lyr = _beta_bell_weight(raw_t, peak_t=0.38)
+    dx0 = w_sty * d_style_orth + w_spk * float(vocal_scale) * d_spk_orth + w_lyr * float(lyric_scale) * d_lyric_orth
+    return _apply_apg_tail(
+        state, x0_111, dx0, raw_t, previous, valid, momentum_beta, eta, scale, tau=tau, w_high=w_high
+    )
+
+
+def _slerp(a, b, weight):
+    """Per-frame norm-preserving spherical interpolation for streaming overlap seams."""
+    na = torch.linalg.vector_norm(a, dim=-1, keepdim=True)
+    nb = torch.linalg.vector_norm(b, dim=-1, keepdim=True)
+    ua = a / torch.clamp(na, min=1e-8)
+    ub = b / torch.clamp(nb, min=1e-8)
+    dot = torch.clamp(torch.sum(ua * ub, dim=-1, keepdim=True), -0.9999, 0.9999)
+    omega = torch.acos(dot)
+    sin_o = torch.sin(omega)
+    dir_interp = torch.where(
+        sin_o > 1e-4,
+        (torch.sin((1.0 - weight) * omega) * ua + torch.sin(weight * omega) * ub) / torch.clamp(sin_o, min=1e-6),
+        torch.lerp(ua, ub, weight),
+    )
+    return ((1.0 - weight) * na + weight * nb) * dir_interp
 
 
 def shared_memory(device):
@@ -185,9 +351,8 @@ class AceMusicFlashDiT:
             config["tower"],
             bidirectional=True,
         )
-        # The empty-text embeddings serve guidance; generation here runs at guidance scale one.
-        for key in ("prompt_null_emb", "lyrics_null_emb"):
-            tensors.pop(key)
+        self.prompt_null = tensors.pop("prompt_null_emb").to(self.device)
+        self.lyrics_null = tensors.pop("lyrics_null_emb").to(self.device)
         self.silence = tensors.pop("silence_latents")[0].to(self.device)
         state = {key.removeprefix("model."): value for key, value in tensors.items()}
         with torch.device("meta"):
@@ -195,10 +360,53 @@ class AceMusicFlashDiT:
         model.load_state_dict(state, strict=True, assign=True)
         model.transformer = backbone
         self.model = model.to(self.device).eval().requires_grad_(False)
+        self.vocal_lora = None
+        adapter_env = os.environ.get("ACEMUSIC_VOCAL_ADAPTER_DIR", "").strip()
+        if adapter_env and Path(adapter_env).exists():
+            self.load_vocal_adapter(adapter_env)
         # TorchInductor only with ACEMUSIC_COMPILE=1 (compiled.py): the audio decoder
         # compiles by default, but prompt, lyrics and window lengths differ from song to
         # song, so here each new sequence length would cost a compile of its own.
         self.forward = Compiled(self.model, "DiT", dynamic=True) if compiled.enabled(self.device) else self.model
+
+    def load_vocal_adapter(self, adapter_dir: Path | str):
+        """Placeholder hook for experimental in-DiT vocal conditioning adapters."""
+        raise NotImplementedError(
+            f"In-DiT vocal adapter loading ({adapter_dir}) is experimental and not included in this release; "
+            "use post-generation RVC v2 stem conversion in acemusic.studio."
+        )
+
+    def set_vocal_lora_scale(self, scale: float) -> None:
+        if self.vocal_lora is not None:
+            self.vocal_lora.set_scale(float(scale))
+
+    def resolve_vocal_reference(
+        self,
+        *,
+        vocal_ref_safetensors: Path | str | None = None,
+        vocal_adapter_dir: Path | str | None = None,
+        lora_scale: float = 1.0,
+    ) -> torch.Tensor | None:
+        """Extract precomputed `[1, V, D]` `vocal_ref_tokens` if supplied in `vocal_ref.safetensors`."""
+        if vocal_adapter_dir:
+            ad_p = str(vocal_adapter_dir)
+            if getattr(self, "_loaded_vocal_adapter_dir", None) != ad_p and Path(ad_p).exists():
+                self.load_vocal_adapter(ad_p)
+                self._loaded_vocal_adapter_dir = ad_p
+        self.set_vocal_lora_scale(float(lora_scale))
+        if not vocal_ref_safetensors or not Path(vocal_ref_safetensors).is_file():
+            return None
+        from safetensors.torch import load_file
+
+        vsf = load_file(str(vocal_ref_safetensors), device="cpu")
+        if "vocal_ref_tokens" in vsf:
+            return vsf["vocal_ref_tokens"].to(self.device)
+        if "clean_waveform_48k" in vsf and hasattr(self.model, "vocal_ref_encoder"):
+            venc = self.model.vocal_ref_encoder
+            if callable(venc) and hasattr(venc, "num_tokens"):
+                with torch.no_grad():
+                    return venc([vsf["clean_waveform_48k"].to(self.device)])
+        return None
 
     def _park(self, name, device):
         """Move one text encoder between the GPU and host memory (low-VRAM mode)."""
@@ -295,14 +503,14 @@ class AceMusicFlashDiT:
                 phases[label] = round(perf_counter() - began, 4)
             return perf_counter()
 
-        for name, text, limit in zip(("prompt", "lyric"), texts, (512, 2048)):
+        for name, text in zip(("prompt", "lyric"), texts):
             cache = self.text_cache[name]
             hits[name] = text in cache
             if not hits[name]:
                 began = perf_counter()
                 embed, tower = self.encoders[name]
                 ids = self.tokenizer(
-                    text, add_special_tokens=False, truncation=True, max_length=limit, return_tensors="pt"
+                    text, add_special_tokens=False, truncation=False, return_tensors="pt"
                 ).input_ids.to(embed.weight.device)
                 began = mark(f"{name}_tokenize", began)
                 if profile and name in self._residents:
@@ -364,6 +572,17 @@ class AceMusicFlashDiT:
         sampler=DEFAULT_SAMPLER,
         full_context=False,
         noise=None,
+        shift=None,
+        frame_offset=0,
+        inpaint_mask=None,
+        context_latents=None,
+        beat_latents=None,
+        beat_gate=None,
+        beat_strength=0.55,
+        vocal_ref_h=None,
+        vocal_scale=1.15,
+        soft_music_h=None,
+        soft_music_alpha=0.0,
     ):
         """Denoise a single music-token sequence. Session steps count solver intervals."""
         started = perf_counter()
@@ -374,8 +593,9 @@ class AceMusicFlashDiT:
             raise ValueError("Invalid reference or overlap for DiT generation")
         if not full_context and frames > WINDOW_FRAMES:
             raise ValueError("music-token input exceeds one streaming window")
-        if scale != 1.0:
-            raise ValueError("The evaluated Flash DiT recipe uses guidance scale one")
+        if not 1.0 <= float(scale) <= 20.0:
+            raise ValueError("DiT guidance scale must be between 1 and 20")
+        scale = float(scale)
         (prompt, lyric), hits = self._conditions(condition)
         self._sync()
         condition_seconds = perf_counter() - started
@@ -385,14 +605,13 @@ class AceMusicFlashDiT:
         source = self.silence.repeat(math.ceil(padded / len(self.silence)), 1)[:padded]
         codes = torch.as_tensor(music_tokens, dtype=torch.long, device=device)
         codes = torch.cat((codes, codes[-1:].expand(padded - frames)))
+        offset = max(0, int(frame_offset)) if not full_context else 0
         if noise is None:
             rows = frames if full_context else WINDOW_FRAMES
-            # Both release backends replay the same saved session seed.
-            # A saved run can supply its exact noise through the noise argument.
             if seed is None:
                 noise = torch.randn((rows, 128), device=device)[:frames]
             else:
-                noise = seeded_noise(rows, seed).to(device)[:frames]
+                noise = seeded_noise(offset + rows, seed).to(device)[offset : offset + frames]
         else:
             noise = torch.as_tensor(noise, dtype=torch.float32, device=device)
             if not full_context and noise.shape == (WINDOW_FRAMES, 128):
@@ -401,40 +620,286 @@ class AceMusicFlashDiT:
                 raise ValueError("Expected one row of noise per music-token frame")
         initial = torch.cat((noise, source[frames:]))
         mask = torch.arange(padded, device=device) < frames
-        chunk_mask = mask.long()
         locked = len(reference) - redo
-        window = self.model.prepare_window(source, chunk_mask, codes, prompt, lyric)
+        if inpaint_mask is not None and context_latents is not None:
+            gen_mask_f = torch.as_tensor(inpaint_mask, dtype=torch.bool, device=device)[:frames]
+            ctx_lat = torch.as_tensor(context_latents, dtype=torch.float32, device=device)[:frames]
+            gen_mask = torch.cat((gen_mask_f, torch.zeros(padded - frames, dtype=torch.bool, device=device)))
+            source = source.clone()
+            source[:frames] = torch.where(gen_mask_f[:, None], source[:frames], ctx_lat.to(source.dtype))
+            clean_anchor = source.float().clone()
+            clean_anchor[:frames] = ctx_lat
+            chunk_mask = gen_mask.long()
+            valid = gen_mask[:, None].float()
+        elif locked > 0 and redo == 0:
+            gen_mask = mask.clone()
+            gen_mask[:locked] = False
+            source = source.clone()
+            source[:locked] = reference[:locked].to(source.dtype)
+            clean_anchor = source.float().clone()
+            clean_anchor[:locked] = reference[:locked]
+            chunk_mask = gen_mask.long()
+            valid = gen_mask[:, None].float()
+        else:
+            gen_mask = mask
+            clean_anchor = None
+            chunk_mask = mask.long()
+            valid = mask[:, None].float()
+
+        beat_lat_t = None
+        beat_gate_t = None
+        if beat_latents is not None and beat_gate is not None:
+            bl = torch.as_tensor(beat_latents, dtype=torch.float32, device=device)[:frames]
+            bg = torch.as_tensor(beat_gate, dtype=torch.float32, device=device)[:frames]
+            if bg.ndim == 1:
+                bg = bg[:, None]
+            beat_lat_t = torch.cat((bl, source[frames:].float()), dim=0)
+            beat_gate_t = torch.cat((bg, torch.zeros((padded - frames, 1), dtype=torch.float32, device=device)), dim=0)
+
+        soft_music_t = None
+        eff_soft_alpha = float(soft_music_alpha)
+        if soft_music_h is not None and eff_soft_alpha > 0.0:
+            sm = torch.as_tensor(soft_music_h, dtype=prompt.dtype, device=device)
+            if sm.ndim == 3:
+                sm = sm[0]
+            sm = sm[:frames]
+            if padded > frames:
+                sm = torch.cat((sm, sm[-1:].expand(padded - frames, -1)), dim=0)
+            soft_music_t = sm
+
+        v_cond_tok = None
+        v_null_tok = None
+        v_count = 1
+        if vocal_ref_h is not None:
+            vh = torch.as_tensor(vocal_ref_h, dtype=prompt.dtype, device=device)
+            if vh.ndim == 2:
+                vh = vh.unsqueeze(0)
+            v_cond_tok = vh
+            v_count = int(vh.shape[1])
+            null_base = self.model.vocal_ref_encoder.null_token.to(device=device, dtype=prompt.dtype)
+            v_null_tok = (
+                null_base[:, :1, :].expand(1, v_count, -1).contiguous()
+                if null_base.shape[1] != v_count
+                else null_base.contiguous()
+            )
+
+        p_null = self.prompt_null.to(device=device, dtype=prompt.dtype).expand(prompt.shape) if scale > 1.0 else None
+        l_null = self.lyrics_null.to(device=device, dtype=lyric.dtype).expand(lyric.shape) if scale > 1.0 else None
+        apg_mom = torch.zeros((padded, 128), device=device, dtype=torch.float32)
+        opts = self.settings
+        actual_nfe = 0
+
+        from ...lm.contract import is_instrumental_lyric
+
+        use_erg = os.environ.get("ACEMUSIC_DIT_ERG", "1") == "1"
+        erg_tau = float(os.environ.get("ACEMUSIC_ERG_TAU", "0.35"))
+        has_real_lyrics = not is_instrumental_lyric(condition.get("lyrics", ""))
+        use_dual_cfg = has_real_lyrics and (os.environ.get("ACEMUSIC_DUAL_CFG", "1") == "1")
+        erg_layers = [
+            self.model.transformer.layers[idx].self_attn
+            for idx in (11, 15, 19)
+            if idx < len(self.model.transformer.layers) and hasattr(self.model.transformer.layers[idx], "self_attn")
+        ]
+
+        cond_prepared = self.model.prepare_window(source, chunk_mask, codes, prompt, lyric) if soft_music_t is None else None
+
+        def _call_single(val, src, cmask, cds, tm, prm, lyr):
+            if soft_music_t is not None:
+                return self.model(
+                    val,
+                    src,
+                    cmask,
+                    cds,
+                    tm,
+                    prm,
+                    lyr,
+                    soft_music_h=soft_music_t,
+                    soft_music_alpha=eff_soft_alpha,
+                ).float()
+            prep = cond_prepared if (prm is prompt and lyr is lyric) else None
+            return self.forward(val, src, cmask, cds, tm, prm, lyr, prepared=prep).float()
+
+        def _forward_uncond_erg(val, src, cmask, cds, tm, prm, lyr):
+            if not use_erg or not erg_layers:
+                return _call_single(val, src, cmask, cds, tm, prm, lyr)
+            orig_scales = [attn.scaling for attn in erg_layers]
+            try:
+                for attn in erg_layers:
+                    attn.scaling = attn.scaling * erg_tau
+                return _call_single(val, src, cmask, cds, tm, prm, lyr)
+            finally:
+                for attn, sc in zip(erg_layers, orig_scales):
+                    attn.scaling = sc
 
         def velocity(x0, eps, raw_t):
-            """State-pair callback, with the released overlap convention for continuation."""
-            state = (1 - raw_t) * x0 + raw_t * eps
-            if locked:
-                state[:locked] = (1 - raw_t) * reference[:locked] + raw_t * noise[:locked]
-            value = torch.where(mask[:, None], state, source)
+            """State-pair callback with Clean-Context M3 Inpaint + Dual/Triple Orthogonalized APG + ERG."""
+            nonlocal apg_mom, actual_nfe
+            state = (1.0 - raw_t) * x0 + raw_t * eps
+            if clean_anchor is not None:
+                value = torch.where(gen_mask[:, None], state, clean_anchor)
+            else:
+                if locked:
+                    state[:locked] = (1.0 - raw_t) * reference[:locked] + raw_t * noise[:locked]
+                value = torch.where(mask[:, None], state, source.float())
             time = torch.tensor([raw_t], device=device)
-            return self.forward(value, source, chunk_mask, codes, time, prompt, lyric, prepared=window).float()
 
-        nfe = evaluations(sampler, steps)
+            if v_cond_tok is not None:
+                if scale > 1.0 and 0.10 < raw_t < 0.86:
+                    if has_real_lyrics:
+                        erg_vec = (
+                            torch.tensor([erg_tau, 1.0, 1.0, 1.0], device=device, dtype=torch.float32)
+                            if (use_erg and erg_layers)
+                            else None
+                        )
+                        vel_4 = self.model.forward_batched(
+                            value,
+                            source,
+                            chunk_mask,
+                            codes,
+                            time,
+                            [p_null, prompt, prompt, prompt],
+                            [l_null, l_null, l_null, lyric],
+                            vocal_ref_tokens=[v_null_tok, v_null_tok, v_cond_tok, v_cond_tok],
+                            num_vocal_tokens=v_count,
+                            soft_music_h=soft_music_t,
+                            soft_music_alpha=eff_soft_alpha,
+                            erg_scale=erg_vec,
+                        )
+                        uncond_v, style_v, style_vocal_v, cond_v = vel_4[0], vel_4[1], vel_4[2], vel_4[3]
+                        actual_nfe += 4
+                    else:
+                        erg_vec = (
+                            torch.tensor([erg_tau, 1.0, 1.0], device=device, dtype=torch.float32)
+                            if (use_erg and erg_layers)
+                            else None
+                        )
+                        vel_3 = self.model.forward_batched(
+                            value,
+                            source,
+                            chunk_mask,
+                            codes,
+                            time,
+                            [p_null, prompt, prompt],
+                            [l_null, l_null, l_null],
+                            vocal_ref_tokens=[v_null_tok, v_null_tok, v_cond_tok],
+                            num_vocal_tokens=v_count,
+                            soft_music_h=soft_music_t,
+                            soft_music_alpha=eff_soft_alpha,
+                            erg_scale=erg_vec,
+                        )
+                        uncond_v, style_v, style_vocal_v = vel_3[0], vel_3[1], vel_3[2]
+                        cond_v = style_vocal_v
+                        actual_nfe += 3
+
+                    out_v, new_mom = _triple_orth_apg_x0(
+                        value,
+                        cond_v,
+                        style_vocal_v,
+                        style_v,
+                        uncond_v,
+                        raw_t,
+                        apg_mom,
+                        valid,
+                        opts.get("apg_momentum", -0.75),
+                        opts.get("apg_eta", 0.0),
+                        scale,
+                        vocal_scale=float(vocal_scale),
+                    )
+                    if not getattr(velocity, "is_midpoint", False):
+                        apg_mom = new_mom
+                else:
+                    cond_v = self.model(
+                        value,
+                        source,
+                        chunk_mask,
+                        codes,
+                        time,
+                        prompt,
+                        lyric,
+                        vocal_ref_tokens=v_cond_tok,
+                        num_vocal_tokens=v_count,
+                        soft_music_h=soft_music_t,
+                        soft_music_alpha=eff_soft_alpha,
+                    ).float()
+                    actual_nfe += 1
+                    out_v = cond_v * valid
+            else:
+                cond_v = _call_single(value, source, chunk_mask, codes, time, prompt, lyric)
+                actual_nfe += 1
+                if scale > 1.0 and 0.10 < raw_t < 0.86:
+                    uncond_v = _forward_uncond_erg(value, source, chunk_mask, codes, time, p_null, l_null)
+                    actual_nfe += 1
+                    style_v = None
+                    if use_dual_cfg:
+                        style_v = _call_single(value, source, chunk_mask, codes, time, prompt, l_null)
+                        actual_nfe += 1
+                    out_v, new_mom = _dual_orth_apg_x0(
+                        value,
+                        cond_v,
+                        style_v,
+                        uncond_v,
+                        raw_t,
+                        apg_mom,
+                        valid,
+                        opts.get("apg_momentum", -0.75),
+                        opts.get("apg_eta", 0.0),
+                        scale,
+                    )
+                    if not getattr(velocity, "is_midpoint", False):
+                        apg_mom = new_mom
+                else:
+                    out_v = cond_v * valid
+
+            if beat_lat_t is not None and 0.35 <= raw_t <= 0.92:
+                g_t = float(beat_strength) * beat_gate_t
+                x0_hat = value - raw_t * out_v
+                x0_locked = (1.0 - g_t) * x0_hat + g_t * beat_lat_t
+                out_v = ((value - x0_locked) / max(raw_t, 1e-5)) * valid
+            return out_v
+
+        solver_steps = evaluations(sampler, steps)
         native_sampler = "euler" if sampler in ("euler16", "euler50") else sampler
-        shift = self.settings["shift"]
-        result = flow_sample(native_sampler, velocity, initial, nfe, shift)[:frames]
-        result[:locked] = reference[:locked]
-        if redo:
-            blend = torch.linspace(0, 1, redo, device=device)[:, None]
-            result[locked : len(reference)] = torch.lerp(reference[locked:], result[locked : len(reference)], blend)
+        eff_shift = float(shift) if shift is not None else (0.65 if native_sampler == "midpoint" else opts["shift"])
+
+        prev_lora_scale = None
+        prev_active_v = None
+        if v_cond_tok is None and self.vocal_lora is not None:
+            # Preserve stock DiT output when no vocal_ref_h is supplied
+            prev_lora_scale = float(self.vocal_lora.lora_scale)
+            self.vocal_lora.set_scale(0.0)
+            if hasattr(self.model.vocal_ref_encoder, "active_num_tokens"):
+                prev_active_v = int(self.model.vocal_ref_encoder.active_num_tokens)
+                self.model.vocal_ref_encoder.active_num_tokens = 1
+        try:
+            result = flow_sample(native_sampler, velocity, initial, solver_steps, eff_shift)[:frames]
+        finally:
+            if prev_lora_scale is not None and self.vocal_lora is not None:
+                self.vocal_lora.set_scale(prev_lora_scale)
+            if prev_active_v is not None:
+                self.model.vocal_ref_encoder.active_num_tokens = prev_active_v
+        if clean_anchor is not None:
+            result = torch.where(gen_mask[:frames, None], result, clean_anchor[:frames])
+        else:
+            result[:locked] = reference[:locked]
+            if redo:
+                blend = torch.linspace(0, 1, redo, device=device)[:, None]
+                if os.environ.get("ACEMUSIC_SLERP_OVERLAP") == "1":
+                    result[locked : len(reference)] = _slerp(reference[locked:], result[locked : len(reference)], blend)
+                else:
+                    result[locked : len(reference)] = torch.lerp(reference[locked:], result[locked : len(reference)], blend)
         self._sync()
         return result, {
             "frames": frames,
             "model_frames": padded,
             "steps": steps,
-            "nfe": nfe,
+            "nfe": actual_nfe or solver_steps,
             "sampler": sampler,
             "condition_cache_hit": all(hits.values()),
             "condition_seconds": condition_seconds,
             "seconds": perf_counter() - started,
             "gdn_backend": self.gdn_backend,
             "conv_backend": self.conv_backend,
-            "shift": shift,
-            "guidance": "none",
+            "shift": eff_shift,
+            "guidance": ("triple_apg_x0" if v_cond_tok is not None else "apg_x0") if scale > 1.0 else "none",
             "cfg_scale": scale,
         }

@@ -1,3 +1,4 @@
+# Notice of Modification: Modified from upstream ACE-Music/ACE-Music-V1-Flash for ACE-Music-Studio (2026).
 """Text conditions handed from the language model to the DiT."""
 
 from __future__ import annotations
@@ -110,10 +111,21 @@ def dit_language(planned: Any, lyrics: str) -> str:
     if first and first not in ("unknown", "und", "zxx", "None", "none", "null", "N/A"):
         return first
     if _identifier is None:
-        from py3langid.langid import MODEL_FILE, LanguageIdentifier
+        try:
+            from py3langid.langid import MODEL_FILE, LanguageIdentifier
 
-        _identifier = LanguageIdentifier.from_pickled_model(MODEL_FILE, norm_probs=True)
-        _identifier.set_languages(list(TRAINING_LANGUAGES))
+            _identifier = LanguageIdentifier.from_pickled_model(MODEL_FILE, norm_probs=True)
+            _identifier.set_languages(list(TRAINING_LANGUAGES))
+        except ImportError:
+            if re.search(r"[\u3040-\u30ff]", words):
+                return "ja"
+            if re.search(r"[\uac00-\ud7af]", words):
+                return "ko"
+            if re.search(r"[\u4e00-\u9fff]", words):
+                return "zh"
+            if re.search(r"[\u0400-\u04ff]", words):
+                return "ru"
+            return "en"
     return _identifier.classify(words)[0]
 
 

@@ -1,17 +1,21 @@
+# Notice of Modification: Modified from upstream ACE-Music/ACE-Music-V1-Flash for ACE-Music-Studio (2026).
 """One song version on disk: options, token cursor, events and committed audio."""
 
 from copy import deepcopy
 import json
+import math
 from pathlib import Path
 import re
+import subprocess
 from threading import Event, RLock
 from time import perf_counter
 from uuid import uuid4
 
 import numpy as np
 
+from .lm import contract
 from .options import validate_options
-from .timeline import FRAME_RATE, SAMPLE_RATE, SAMPLES_PER_FRAME, Timeline
+from .timeline import CONTEXT, FRAME_RATE, SAMPLE_RATE, SAMPLES_PER_FRAME, Timeline
 
 
 class Session:
@@ -246,3 +250,273 @@ class Session:
     def new_branch(self, root, options):
         """A new session for a retake; the executor overrides this to use the ID the Rust service chose."""
         return Session(root, options)
+
+    @classmethod
+    def fork_external(
+        cls,
+        root: Path,
+        *,
+        pcm=None,
+        latent=None,
+        music_tokens=None,
+        audio_path: str | Path | None = None,
+        options: dict | None = None,
+        caption: str = "Seamless studio continuation",
+        lyrics: str = "[Instrumental]",
+        bpm: float | int | None = None,
+        keyscale: str | None = None,
+        timesignature: str | int | None = None,
+        language: str = "en",
+        duration: float | None = None,
+        extend_seconds: float | None = 30.0,
+        cut_seconds: float | None = None,
+        snap_to_bar: bool = False,
+        seed: int = -1,
+        abc_score: str | None = None,
+        tokenizer=None,
+        music_id_offset: int = 248_077,
+        key: str | None = None,
+    ) -> "Session":
+        """Create a resumable music-stage session from external audio, SpecEncoder-4096 latents, and 25 Hz semantic tokens."""
+
+        def _to_np(val):
+            if hasattr(val, "detach"):
+                return val.detach().cpu().numpy()
+            return np.asarray(val)
+
+        if pcm is None:
+            if audio_path is None:
+                raise ValueError("fork_external requires either pcm or audio_path")
+            p = Path(audio_path)
+            if not p.is_file():
+                raise FileNotFoundError(f"External audio file not found: {p}")
+            try:
+                import scipy.signal
+                import soundfile as sf
+
+                arr, sr = sf.read(str(p), dtype="float32", always_2d=True)
+                if arr.shape[1] == 1:
+                    arr = np.repeat(arr, 2, axis=1)
+                else:
+                    arr = arr[:, :2]
+                if sr != SAMPLE_RATE:
+                    g = math.gcd(SAMPLE_RATE, sr)
+                    arr = scipy.signal.resample_poly(arr, SAMPLE_RATE // g, sr // g, axis=0).astype(np.float32)
+                pcm_2d = np.ascontiguousarray(arr, dtype=np.float32)
+            except Exception:
+                raw = subprocess.check_output(
+                    ["ffmpeg", "-v", "error", "-i", str(p), "-ac", "2", "-ar", str(SAMPLE_RATE), "-f", "f32le", "-"]
+                )
+                pcm_2d = np.frombuffer(raw, dtype=np.float32).reshape(-1, 2).copy()
+        else:
+            pcm_arr = _to_np(pcm).astype(np.float32, copy=False)
+            if pcm_arr.ndim == 3:
+                pcm_arr = pcm_arr[0]
+            if pcm_arr.ndim == 1:
+                pcm_2d = np.stack([pcm_arr, pcm_arr], axis=-1)
+            elif pcm_arr.shape[0] == 2 and pcm_arr.shape[1] != 2:
+                pcm_2d = np.ascontiguousarray(pcm_arr.T)
+            else:
+                pcm_2d = np.ascontiguousarray(pcm_arr[:, :2])
+
+        pcm_frames = len(pcm_2d) // SAMPLES_PER_FRAME
+        if pcm_frames < 2:
+            raise ValueError("External audio must contain at least 2 frames (0.08 s) at 48 kHz")
+
+        if latent is None or music_tokens is None:
+            try:
+                import os
+                import torch
+                from .studio.cli import lazy_load_semantic_tokenizer, lazy_load_spec_encoder
+
+                use_cuda = (
+                    torch.cuda.is_available()
+                    and os.environ.get("CUDA_VISIBLE_DEVICES", "0") != ""
+                    and os.environ.get("ACEMUSIC_CPU_ONLY") != "1"
+                )
+                dev = "cuda" if use_cuda else "cpu"
+                wav_t = torch.from_numpy(pcm_2d[: pcm_frames * SAMPLES_PER_FRAME].T.copy()).unsqueeze(0)
+                if latent is None:
+                    enc_mod, _ = lazy_load_spec_encoder(device=dev)
+                    if enc_mod is not None:
+                        if hasattr(enc_mod, "encode_full_song_overlap"):
+                            latent = enc_mod.encode_full_song_overlap(wav_t.to(dev))[0].T.cpu().numpy()
+                        else:
+                            latent = enc_mod.encode(wav_t.to(dev))[0].T.cpu().numpy()
+                        del enc_mod
+                if music_tokens is None:
+                    tok_mod, _ = lazy_load_semantic_tokenizer(device=dev)
+                    if tok_mod is not None and hasattr(tok_mod, "encode_tokens"):
+                        t_out = tok_mod.encode_tokens(wav_t.to(dev))
+                        music_tokens = t_out[0].cpu().tolist()
+                        del tok_mod
+                    elif tok_mod is not None and hasattr(tok_mod, "decode_viterbi_beam"):
+                        t_out, _ = tok_mod.decode_viterbi_beam(wav_t.to(dev))
+                        music_tokens = t_out[0].cpu().tolist()
+                        del tok_mod
+                if use_cuda:
+                    import gc
+
+                    gc.collect()
+                    torch.cuda.empty_cache()
+            except Exception as exc:
+                raise RuntimeError(
+                    "External audio continuation failed while encoding prefix latents/tokens. "
+                    "Run `python -m acemusic.studio.cli download` to install Studio checkpoints."
+                ) from exc
+            if latent is None or music_tokens is None:
+                missing_parts = [
+                    name
+                    for name, val in (("spec_encoder_4096.safetensors", latent), ("semantic_tokenizer_25hz.safetensors", music_tokens))
+                    if val is None
+                ]
+                raise FileNotFoundError(
+                    f"Missing required Studio checkpoint(s) for external continuation: {', '.join(missing_parts)}. "
+                    "Run `python -m acemusic.studio.cli download` first."
+                )
+
+        lat_np = _to_np(latent).astype(np.float32, copy=False)
+        if lat_np.ndim == 3:
+            lat_np = lat_np[0]
+        if lat_np.ndim == 2 and lat_np.shape[0] == 128 and lat_np.shape[1] != 128:
+            lat_np = lat_np.T
+        if lat_np.ndim != 2 or lat_np.shape[1] != 128:
+            raise ValueError(f"Expected latent shape (T, 128) or (128, T), got {lat_np.shape}")
+
+        tok_list = [int(t) for t in _to_np(music_tokens).reshape(-1).tolist()]
+        if any(not (0 <= t < contract.MUSIC_TOKEN_VOCAB) for t in tok_list):
+            raise ValueError("music_tokens must all be in 0..32767")
+
+        avail_frames = min(len(lat_np), len(tok_list), pcm_frames)
+        base_opts = dict(options or {})
+        eff_bpm = bpm if bpm is not None else base_opts.get("bpm")
+        eff_ts = timesignature if timesignature is not None else base_opts.get("timesignature")
+
+        cut_sec = (avail_frames / FRAME_RATE) if cut_seconds is None else float(cut_seconds)
+        if not 0 < cut_sec <= (avail_frames / FRAME_RATE) + 1e-6:
+            raise ValueError("cut_seconds is outside available external audio frames")
+        if snap_to_bar and eff_bpm is not None and float(eff_bpm) > 0:
+            beats = int(str(eff_ts).split("/")[0]) if eff_ts else 4
+            bar_sec = (60.0 / float(eff_bpm)) * max(1, beats)
+            if cut_sec >= bar_sec:
+                cut_sec = math.floor((cut_sec + 1e-6) / bar_sec) * bar_sec
+
+        frame = min(avail_frames, int(round(cut_sec * FRAME_RATE))) // 2 * 2
+        if frame < 2:
+            raise ValueError("External continuation prefix must retain at least 2 frames (0.08 s)")
+
+        prefix_sec = frame / FRAME_RATE
+        target_dur = (
+            float(duration)
+            if duration is not None
+            else (
+                float(base_opts["duration"])
+                if base_opts.get("duration") is not None
+                else prefix_sec + float(30.0 if extend_seconds is None else extend_seconds)
+            )
+        )
+        target_dur = min(max(prefix_sec + 0.08, target_dur), float(contract.MAX_DURATION_SECONDS))
+
+        merged_opts = {
+            **base_opts,
+            "caption": str(base_opts.get("caption") or caption).strip(),
+            "lyrics": str(base_opts.get("lyrics") if base_opts.get("lyrics") is not None else lyrics),
+            "bpm": eff_bpm,
+            "keyscale": keyscale if keyscale is not None else base_opts.get("keyscale"),
+            "timesignature": eff_ts,
+            "duration": target_dur,
+            "seed": seed if seed != -1 or "seed" not in base_opts else base_opts["seed"],
+            "abc": bool(abc_score) if "abc" not in base_opts else bool(base_opts["abc"]),
+        }
+        if abc_score:
+            merged_opts["score"] = abc_score
+        validated = validate_options(merged_opts)
+        if base_opts.get("reference_tokens") is not None:
+            validated["reference_tokens"] = base_opts["reference_tokens"]
+
+        branch = cls(root, validated, key=key)
+        branch.timeline.latent = lat_np[:frame].astype(np.float32, copy=True)
+        branch.timeline.committed = frame * SAMPLES_PER_FRAME
+        branch.timeline.pending = pcm_2d[
+            branch.timeline.committed : branch.timeline.committed + CONTEXT * SAMPLES_PER_FRAME
+        ].astype(np.float32, copy=True)
+        branch.timeline.retake = True
+        branch.append(0, pcm_2d[: branch.timeline.committed], retained=True)
+
+        plan_bpm = validated["bpm"] if validated["bpm"] is not None else 120
+        plan_bpm_str = str(int(plan_bpm) if isinstance(plan_bpm, float) and plan_bpm.is_integer() else plan_bpm)
+        plan_key = validated["keyscale"] or "C major"
+        plan_ts = str(validated["timesignature"] or "4")
+        plan_lang = "zxx" if contract.is_instrumental_lyric(validated["lyrics"]) else str(language or "en")
+        plan_dur = validated["duration"] or target_dur
+        plan = (
+            f"<think>\nbpm: {plan_bpm_str}\ncaption: {validated['caption']}\nduration: {plan_dur:.15g}\n"
+            f"keyscale: {plan_key}\nlanguage: {plan_lang}\ntimesignature: {plan_ts}\n</think>"
+        )
+        meta = contract.parse_cot_metadata(plan)
+        condition = {
+            "caption": validated["caption"],
+            "lyrics": validated["lyrics"],
+            "duration_seconds": float(plan_dur),
+            "bpm": meta.get("bpm"),
+            "timesignature": meta.get("timesignature"),
+            "keyscale": meta.get("keyscale"),
+            "vocal_language": meta.get("language"),
+            "caption_source": "user_input",
+        }
+
+        from .lm.stages import format_reference_field
+
+        user = contract.prepare_user_prompt(validated["caption"], validated["lyrics"])
+        ref_field = format_reference_field(validated.get("reference_tokens"))
+        chat = contract.build_chat_prompt(user + f"\n\n# Reference\n{ref_field}\nuse_abc: {str(validated['abc']).lower()}")
+        suffix = f"\n<abc>\n{validated['score']}\n</abc>\n\n" if validated.get("score") else "\n\n"
+        prefix_text = chat + plan + suffix
+
+        if tokenizer is None:
+            try:
+                from transformers import AutoTokenizer
+                from .studio.paths import models_root
+
+                lm_tok_dir = models_root() / "lm"
+                if (lm_tok_dir / "tokenizer.json").is_file():
+                    tokenizer = AutoTokenizer.from_pretrained(str(lm_tok_dir), local_files_only=True)
+                    m0 = tokenizer.convert_tokens_to_ids("<|00000|>")
+                    if isinstance(m0, int) and m0 > 0:
+                        music_id_offset = m0
+            except Exception:
+                tokenizer = None
+
+        first = int(music_id_offset)
+        last = first + contract.MUSIC_TOKEN_VOCAB - 1
+        kept_tokens = tok_list[:frame]
+        kept_ids = [first + t for t in kept_tokens]
+        encoded_prefix = tokenizer.encode(prefix_text, add_special_tokens=False) if tokenizer is not None else []
+
+        branch.state = {
+            "stage": "music",
+            "prefix": encoded_prefix,
+            "ids": kept_ids,
+            "music_tokens": kept_tokens,
+            "music_id_range": [first, last],
+            "music_limit": contract.code_generation_budget(float(plan_dur)),
+            "plan": plan,
+            "metadata": meta,
+            "condition": condition,
+        }
+        if tokenizer is None:
+            branch.state["prefix_text"] = prefix_text
+
+        branch.status = "paused"
+        branch.emit("plan", text=plan)
+        branch.emit("metadata", metadata=meta, condition=condition)
+        branch.emit(
+            "fork",
+            source=str(audio_path or "external"),
+            cut_frame=frame,
+            seconds=frame / FRAME_RATE,
+            seed=branch.options["seed"],
+            external=True,
+        )
+        branch.save()
+        return branch

@@ -1,3 +1,4 @@
+# Notice of Modification: Modified from upstream ACE-Music/ACE-Music-V1-Flash for ACE-Music-Studio (2026).
 """Flow-ODE sampling for the DiT.
 
 ``steps`` counts network forwards here. The caller converts solver intervals
@@ -70,7 +71,7 @@ def _check_flow_sampler(sampler: str, steps: int) -> None:
     """Reject an unknown sampler or fewer steps than the method needs."""
     if sampler not in FLOW_SAMPLERS:
         raise ValueError(f"unknown flow sampler {sampler!r}, expected one of {FLOW_SAMPLERS}")
-    if sampler == "ab3" and steps < 2:
+    if sampler in ("ab3", "midpoint") and steps < 2:
         raise ValueError(f"the {sampler} sampler needs steps >= 2, got {steps}")
 
 
@@ -111,6 +112,63 @@ def ab3_sample(predict: Callable[[Tensor, Tensor, float], Tensor], noise: Tensor
     return x0
 
 
+def _haar_dcw_correct(x0_new: Tensor, x0_prev: Tensor, raw_t: float, s_low: float = 0.05, s_high: float = 0.04) -> Tensor:
+    """1D Temporal Haar Wavelet Differential Correction (DCW, CVPR 2026 / ACE-Step 1.5).
+
+    Boosts low-frequency structure early (`t -> 1`) and 40 ms transient sharpness late (`t -> 0`).
+    """
+    n = (x0_new.shape[0] // 2) * 2
+    if n < 4:
+        return x0_new
+    x_even, x_odd = x0_new[:n:2], x0_new[1:n:2]
+    y_even, y_odd = x0_prev[:n:2], x0_prev[1:n:2]
+    x_low, x_high = 0.5 * (x_even + x_odd), 0.5 * (x_even - x_odd)
+    y_low, y_high = 0.5 * (y_even + y_odd), 0.5 * (y_even - y_odd)
+    x_low = x_low + raw_t * s_low * (x_low - y_low)
+    x_high = x_high + (1.0 - raw_t) * s_high * (x_high - y_high)
+    out = x0_new.clone()
+    out[:n:2] = x_low + x_high
+    out[1:n:2] = x_low - x_high
+    return out
+
+
+def midpoint_sample(
+    predict: Callable[[Tensor, Tensor, float], Tensor], noise: Tensor, steps: int, shift: float
+) -> Tensor:
+    """2nd-order explicit Midpoint (RK2) flow solver on `(x0, eps)` with `steps` exact NFEs + Haar DCW."""
+    lead_euler = steps % 2
+    intervals = steps // 2
+    times = euler_times(intervals + lead_euler, shift)
+    x0 = torch.zeros_like(noise)
+    eps = noise
+    start_idx = 0
+    if lead_euler:
+        t0 = float(times[0])
+        v0 = predict(x0, eps, t0).to(torch.float32)
+        st0 = (1.0 - t0) * x0 + t0 * eps
+        x0 = st0 - t0 * v0
+        eps = st0 + (1.0 - t0) * v0
+        start_idx = 1
+    for index in range(start_idx, len(times) - 1):
+        time = float(times[index])
+        step = time - float(times[index + 1])
+        state = (1.0 - time) * x0 + time * eps
+        v1 = predict(x0, eps, time).to(torch.float32)
+        x0_mid = state - time * v1
+        half = (x0_mid, state + (1.0 - time) * v1)
+        setattr(predict, "is_midpoint", True)
+        try:
+            v2 = predict(*half, time - 0.5 * step).to(torch.float32)
+        finally:
+            setattr(predict, "is_midpoint", False)
+        x0_next = state - time * v2
+        if index > start_idx:
+            x0_next = _haar_dcw_correct(x0_next, x0, time)
+        x0 = x0_next
+        eps = (state - (1.0 - time) * x0) / max(time, 1e-5)
+    return x0
+
+
 def flow_sample(
     sampler: str,
     predict: Callable[[Tensor, Tensor, float], Tensor],
@@ -141,4 +199,6 @@ def flow_sample(
         return x0
     if sampler == "euler":
         return euler_sample(predict, noise, euler_times(steps, shift))
+    if sampler == "midpoint":
+        return midpoint_sample(predict, noise, steps, shift)
     return ab3_sample(predict, noise, euler_times(steps - 1, shift))

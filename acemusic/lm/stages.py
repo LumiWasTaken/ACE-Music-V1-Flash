@@ -1,3 +1,4 @@
+# Notice of Modification: Modified from upstream ACE-Music/ACE-Music-V1-Flash for ACE-Music-Studio (2026).
 """Plan, ABC score and music-token stages of the language model, shared by every runtime.
 
 A runtime (``backend/mlx/lm.py``, ``backend/pytorch/lm.py``) loads the model and samples one
@@ -5,6 +6,7 @@ stage; ``LMStages.run`` drives the stages, keeps the resumable token cursor and 
 """
 
 import json
+import os
 from pathlib import Path
 from queue import Queue
 import re
@@ -23,10 +25,82 @@ from ..host.triton_debug import install as install_triton_debug
 log = get_logger("lm")
 
 
-# Text that ends a text stage; the music stage ends at an end token.
-STOPS = {"plan": ["</think>"], "abc": ["</abc>"], "music": None}
+# Text that ends a text stage; the music and understand stages end at an end token.
+STOPS = {"plan": ["</think>"], "abc": ["</abc>"], "music": None, "understand": None}
 # The plan's fields in the order the model was trained to write them.
 PLAN_FIELDS = ("bpm", "caption", "duration", "keyscale", "language", "timesignature")
+# Pre-sanitization reverse audio understanding system instruction (music_tokens -> metadata + ABC + lyrics).
+UNDERSTAND_SYSTEM_PROMPT = (
+    "# Instruction\nUnderstand the given musical conditions and describe the audio semantics accordingly:\n\n"
+)
+_BANNED_AUDIO_SPECIALS = ("<|audio_start|>", "<|audio_end|>", "<|audio_pad|>")
+_REF_TOKEN_FULL_RE = re.compile(r"^(?:<\|\d{5}\|>)+$")
+_REF_TOKEN_ITEM_RE = re.compile(r"<\|(\d{5})\|>")
+
+
+def format_reference_field(reference_tokens) -> str:
+    """Format optional ``reference_tokens`` into bare ``<|00000|>..<|32767|>`` or ``'none'``."""
+    if reference_tokens is None:
+        return "none"
+    if isinstance(reference_tokens, str):
+        text = reference_tokens.strip()
+        if not text or text.casefold() == "none":
+            return "none"
+        for bad in _BANNED_AUDIO_SPECIALS:
+            if bad in text:
+                raise ValueError(f"Forbidden untrained token {bad!r} in reference_tokens; use bare <|NNNNN|>")
+        if not _REF_TOKEN_FULL_RE.fullmatch(text):
+            raise ValueError("reference_tokens string must contain only bare <|00000|>..<|32767|> tokens")
+        for match in _REF_TOKEN_ITEM_RE.finditer(text):
+            if int(match.group(1)) >= contract.MUSIC_TOKEN_VOCAB:
+                raise ValueError(f"Music reference token <|{match.group(1)}|> out of range 0..32767")
+        return text
+    if hasattr(reference_tokens, "tolist"):
+        items = reference_tokens.tolist()
+    else:
+        items = list(reference_tokens)
+    if not items:
+        return "none"
+    parts = []
+    for raw in items:
+        val = int(raw)
+        if not 0 <= val < contract.MUSIC_TOKEN_VOCAB:
+            raise ValueError(f"Music reference token {val} out of range 0..{contract.MUSIC_TOKEN_VOCAB - 1}")
+        parts.append(f"<|{val:05d}|>")
+    return "".join(parts)
+
+
+def parse_understand_response(raw_text: str) -> dict:
+    """Extract CoT YAML metadata, optional ``<abc>`` score, and lyrics from an understanding pass."""
+    cleaned = raw_text.replace("<|im_end|>", "").replace("<|endoftext|>", "").strip()
+    meta = {}
+    rest = cleaned
+    if "<think>" in cleaned and "</think>" in cleaned:
+        cot, ok = contract.extract_cot(cleaned[cleaned.index("<think>") :])
+        if ok:
+            try:
+                meta = contract.parse_cot_metadata(cot)
+            except (ValueError, TypeError):
+                meta = {}
+            rest = cleaned[cleaned.index("</think>") + len("</think>") :].strip()
+    abc_score = ""
+    if "<abc>" in rest and "</abc>" in rest:
+        a0 = rest.index("<abc>") + len("<abc>")
+        a1 = rest.index("</abc>", a0)
+        abc_score = rest[a0:a1].strip()
+        rest = (rest[: rest.index("<abc>")] + "\n" + rest[a1 + len("</abc>") :]).strip()
+    lyrics = rest.split("# Lyric", 1)[1].strip() if "# Lyric" in rest else rest
+    return {
+        "bpm": meta.get("bpm"),
+        "caption": meta.get("caption") or "",
+        "duration": meta.get("duration"),
+        "keyscale": meta.get("keyscale") or "",
+        "language": meta.get("language") or "",
+        "timesignature": meta.get("timesignature") or "",
+        "abc": abc_score,
+        "lyrics": lyrics,
+        "raw_text": raw_text,
+    }
 
 
 class Paused(Exception):
@@ -398,15 +472,20 @@ class LMStages:
         self.sampling = o.get("sampling") or SAMPLING_DEFAULTS
         seed = o["seed"]
         user = contract.prepare_user_prompt(o["caption"], o["lyrics"])
-        chat = contract.build_chat_prompt(user + f"\n\n# Reference\nnone\nuse_abc: {str(o['abc']).lower()}")
-        state = job.get("state") or {"stage": "plan", "prefix": self.encode(chat), "ids": [], "music_tokens": []}
-        # The prompt for every stage after the plan. With plan_caption_prompt the given
-        # description stands in for the caption there, so the score and music tokens see
-        # only it; the plan itself is still written from the user's caption.
+        ref_field = format_reference_field(o.get("reference_tokens"))
+        chat = contract.build_chat_prompt(user + f"\n\n# Reference\n{ref_field}\nuse_abc: {str(o['abc']).lower()}")
         later_user = user
         if o.get("plan_caption_prompt") and o.get("plan_caption"):
             later_user = contract.prepare_user_prompt(o["plan_caption"], o["lyrics"])
-        later_chat = contract.build_chat_prompt(later_user + f"\n\n# Reference\nnone\nuse_abc: {str(o['abc']).lower()}")
+        later_chat = contract.build_chat_prompt(later_user + f"\n\n# Reference\n{ref_field}\nuse_abc: {str(o['abc']).lower()}")
+        state = job.get("state") or {"stage": "plan", "prefix": self.encode(chat), "ids": [], "music_tokens": []}
+        if "prefix_text" in state and not state.get("prefix"):
+            state["prefix"] = self.encode(state.pop("prefix_text"))
+        if state.get("music_id_range") and state["music_id_range"] != [self.first, self.last] and state.get("ids"):
+            old_first, old_last = state["music_id_range"]
+            state["ids"] = [
+                (tok - old_first + self.first) if old_first <= tok <= old_last else tok for tok in state["ids"]
+            ]
         # Recompute on resume as well: older sessions stored the planner's estimate as a limit.
         maximum = o.get("max_duration") or contract.MAX_DURATION_SECONDS
         state["music_limit"] = contract.code_generation_budget(o.get("duration") or maximum)
@@ -457,6 +536,7 @@ class LMStages:
         profiling = o.get("profile_timing", False)
         first_output = None
         first_count = 0
+        guard = None
 
         def stage_event(event, **fields):
             nonlocal preview, preview_lines, generated_tokens, last_reported
@@ -615,8 +695,6 @@ class LMStages:
                             plan = contract.replace_cot_caption(plan, o["plan_caption"])
                         meta = contract.parse_cot_metadata(plan)
                         if "duration" in given:
-                            # The plan holds the requested length as written; the 30-second floor of
-                            # the automatic budget applies only when the model chose the length itself.
                             duration = contract.inferred_duration_seconds(meta, units_per_second=1)
                         else:
                             _, duration = contract.automatic_code_generation_budget(meta, units_per_second=1)
@@ -638,8 +716,10 @@ class LMStages:
                         # A plan longer than the song may be is shortened to the maximum.
                         plan = contract.replace_cot_duration(plan, duration, units_per_second=1)
                         meta = contract.parse_cot_metadata(plan)
+                    keep_user = os.environ.get("ACEMUSIC_KEEP_CAPTION") == "1"
+                    chosen_caption = o["caption"] if keep_user else (meta.get("caption") or o["caption"])
                     condition = {
-                        "caption": meta.get("caption") or o["caption"],
+                        "caption": chosen_caption,
                         "lyrics": o["lyrics"],
                         "duration_seconds": duration,
                         "bpm": meta.get("bpm"),
@@ -723,6 +803,40 @@ class LMStages:
         state["lm_complete"] = True
         emit("checkpoint", state=state)
         return {"status": "complete", "music_frames": len(state["music_tokens"])}
+
+    def understand_tokens(self, music_tokens, max_new_tokens: int = 1024, *, seed: int = 0) -> dict:
+        """Reverse audio understanding: ``music_tokens -> BPM, Key, Caption, ABC, & Lyrics``."""
+        ref_str = format_reference_field(music_tokens)
+        if ref_str == "none":
+            raise ValueError("understand_tokens requires a non-empty music token sequence")
+        prompt = contract.build_chat_prompt(ref_str, system_prompt=UNDERSTAND_SYSTEM_PROMPT)
+        state = {
+            "stage": "understand",
+            "prefix": self.encode(prompt),
+            "ids": [],
+            "music_tokens": [],
+            "music_id_range": [self.first, self.last],
+        }
+        prev_sampling = self.sampling
+        self.sampling = {
+            **SAMPLING_DEFAULTS,
+            **(prev_sampling or {}),
+            "understand": (prev_sampling or {}).get(
+                "understand",
+                {"temperature": 0.3, "top_k": 30, "top_p": 0.9, "penalty": 1.0, "window": 0},
+            ),
+        }
+        try:
+            self.sample(
+                state,
+                seed=seed,
+                limit=int(max_new_tokens),
+                cancel=Cancel(Path("/dev/null"), touch=False),
+                emit=lambda *_a, **_kw: None,
+            )
+        finally:
+            self.sampling = prev_sampling
+        return parse_understand_response(self.decode(state["ids"]))
 
 
 def serve(load, checkpoint: Path, *, backend: str, apc: bool = False):

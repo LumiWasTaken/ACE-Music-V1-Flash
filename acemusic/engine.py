@@ -1,3 +1,4 @@
+# Notice of Modification: Modified from upstream ACE-Music/ACE-Music-V1-Flash for ACE-Music-Studio (2026).
 """Local model executor for the Rust service (version 1 JSON Lines protocol).
 
 This module has no HTTP routes, business queue, public job state or library writes.
@@ -815,8 +816,8 @@ class Executor:
             options = validate_options({"caption": tags["title"] or data["name"]})
             options.update(
                 upload=data["name"],
-                caption=tags["caption"][:4096],
-                lyrics=tags["lyrics"][: 4096 - len(tags["caption"][:4096])],
+                caption=tags["caption"],
+                lyrics=tags["lyrics"],
             )
             audio.astype("<f4").tofile(directory / "audio.f32")
             return {

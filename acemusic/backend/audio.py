@@ -1,3 +1,4 @@
+# Notice of Modification: Modified from upstream ACE-Music/ACE-Music-V1-Flash for ACE-Music-Studio (2026).
 """The resident audio worker: one request protocol for every backend.
 
 A backend supplies its two models and the conversion between NumPy arrays and its own
@@ -37,6 +38,34 @@ def audio_handler(dit, decoder, *, backend, to_array, to_numpy, measure=None):
     def denoise(request):
         sampler = request.get("sampler", DEFAULT_SAMPLER)
         scale = request.get("cfg_scale")
+        extra = {}
+        if backend == "pytorch":
+            if request.get("shift") is not None:
+                extra["shift"] = request["shift"]
+            if "frame_offset" in request:
+                extra["frame_offset"] = int(request["frame_offset"])
+            if request.get("inpaint_mask") is not None:
+                extra["inpaint_mask"] = np.load(request["inpaint_mask"], allow_pickle=False)
+            if request.get("context_latents") is not None:
+                extra["context_latents"] = np.load(request["context_latents"], allow_pickle=False)
+            if request.get("beat_latents") is not None:
+                extra["beat_latents"] = np.load(request["beat_latents"], allow_pickle=False)
+            if request.get("beat_gate") is not None:
+                extra["beat_gate"] = np.load(request["beat_gate"], allow_pickle=False)
+            if request.get("beat_strength") is not None:
+                extra["beat_strength"] = float(request["beat_strength"])
+            if hasattr(dit, "resolve_vocal_reference") and (
+                request.get("vocal_ref_safetensors") or request.get("vocal_adapter_dir")
+            ):
+                v_h = dit.resolve_vocal_reference(
+                    vocal_ref_safetensors=request.get("vocal_ref_safetensors"),
+                    vocal_adapter_dir=request.get("vocal_adapter_dir"),
+                    lora_scale=float(request["vocal_lora_scale"]) if request.get("vocal_lora_scale") is not None else 1.0,
+                )
+                if v_h is not None:
+                    extra["vocal_ref_h"] = v_h
+            if request.get("vocal_scale") is not None:
+                extra["vocal_scale"] = float(request["vocal_scale"])
         latent, metrics = dit.generate(
             request["music_tokens"],
             request["condition"],
@@ -47,6 +76,7 @@ def audio_handler(dit, decoder, *, backend, to_array, to_numpy, measure=None):
             scale=1.0 if scale is None else scale,
             sampler=sampler,
             full_context=bool(request.get("full_context")),
+            **extra,
         )
         np.save(request["out"], to_numpy(latent), allow_pickle=False)
         # The coordinator reports each window; this detail stays in the audio log.
@@ -65,7 +95,6 @@ def audio_handler(dit, decoder, *, backend, to_array, to_numpy, measure=None):
         latent = to_array(np.load(request["latent"], allow_pickle=False))
         start = request.get("pcm_start", 0)
         if request.get("first_piece"):
-            # The first stable piece of a window, published while the rest is still decoding.
             audio = next(decoder.iter_pcm(latent, start_sample=start))
         else:
             audio = decoder.decode(latent, start_sample=start)

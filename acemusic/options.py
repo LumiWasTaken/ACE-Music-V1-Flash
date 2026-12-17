@@ -1,3 +1,4 @@
+# Notice of Modification: Modified from upstream ACE-Music/ACE-Music-V1-Flash for ACE-Music-Studio (2026).
 """Generation options of one request, as the command line, the service and saved songs hold them."""
 
 import math
@@ -83,8 +84,8 @@ def validate_options(values: dict) -> dict:
         "abc": bool(values.get("abc", True)),
         "music": bool(values.get("music", True)),
     }
-    if not out["caption"] or len(out["caption"]) + len(out["lyrics"]) > 4096:
-        raise ValueError("caption is required and combined text must fit 4096 characters")
+    if not out["caption"]:
+        raise ValueError("caption is required")
     for name in ("duration", "max_duration"):
         value = values.get(name)
         if value is None or value == "":
@@ -101,7 +102,7 @@ def validate_options(values: dict) -> dict:
     out["bpm"] = None if bpm is None or bpm == "" else float(bpm)
     if out["bpm"] is not None and not 0.08 <= out["bpm"] <= 300:
         raise ValueError("bpm must be finite and between 0.08 and 300")
-    for name in ("keyscale", "timesignature"):
+    for name in ("keyscale", "timesignature", "language"):
         out[name] = str(values.get(name) or "").strip() or None
         # Each override is placed on one line of the model's plan.
         if out[name] and re.search(r"[\r\n]|</?think>|<\|[^|]*\|>", out[name]):
@@ -162,6 +163,10 @@ def validate_options(values: dict) -> dict:
     out["cfg_scale"] = 1.0 if raw_cfg in (None, "") else float(raw_cfg)  # evaluated: no guidance
     if not 1 <= out["cfg_scale"] <= 20:
         raise ValueError("DiT guidance scale must be between 1 and 20")
+    raw_shift = values.get("shift")
+    out["shift"] = None if raw_shift in (None, "") else float(raw_shift)
+    if out["shift"] is not None and not 0.1 <= out["shift"] <= 5.0:
+        raise ValueError("DiT shift must be between 0.1 and 5.0")
     out["sampling"] = validate_sampling(values)
     # A given musical score (ABC), for a cover: the language model writes its plan, then takes
     # this score in place of writing one, and goes on to the music tokens.
@@ -186,11 +191,12 @@ def validate_options(values: dict) -> dict:
             raise ValueError("The musical score needs a K: header and at least one complete bar")
         out["score"] = complete
         out["abc"] = True
-        # The plan is written before the score, with the score's key, metre and tempo as its
-        # values, as given values are; values the request gives itself win.
         for name, value in score_metas(complete).items():
             if out.get(name) is None:
                 out[name] = value
+
+    if values.get("reference_tokens") is not None:
+        out["reference_tokens"] = values["reference_tokens"]
     # Concurrency: how many queued new songs may be generated at once (the language model
     # decodes them together); 1 makes them one after another.
     out["concurrency"] = int(values.get("concurrency") or 1)

@@ -1,3 +1,4 @@
+# Notice of Modification: Modified from upstream ACE-Music/ACE-Music-V1-Flash for ACE-Music-Studio (2026).
 """Run the language model and audio processes for a session, or for several sessions whose
 language-model stages are decoded together, and publish each session's ordered events."""
 
@@ -217,20 +218,20 @@ class Pipeline:
         # Every window of a song uses the song's seed, as the reference implementation does.
         seed = session.options["seed"]
         log.debug("DiT window {}-{} ({} frames) starts", window.start, window.end, window.end - window.start)
-        dit = self.call_audio(
-            "dit",
-            dict(
-                music_tokens=state["music_tokens"][window.start : window.end],
-                condition=state["condition"],
-                seed=seed,
-                reference=ref,
-                redo=window.redo,
-                out=latent,
-                sampler=session.options["sampler"],
-                steps=session.options.get("steps"),
-                cfg_scale=session.options.get("cfg_scale"),
-            ),
+        dit_req = dict(
+            music_tokens=state["music_tokens"][window.start : window.end],
+            condition=state["condition"],
+            seed=seed,
+            reference=ref,
+            redo=window.redo,
+            out=latent,
+            sampler=session.options["sampler"],
+            steps=session.options.get("steps"),
+            cfg_scale=session.options.get("cfg_scale"),
+            shift=session.options.get("shift"),
+            frame_offset=(window.start if os.environ.get("ACEMUSIC_WINDOW_NOISE_OFFSET") == "1" else 0),
         )
+        dit = self.call_audio("dit", dit_req)
         session.emit("dit", start=window.start, end=window.end, locked=window.locked, redo=window.redo, **dit)
         log.info(
             "DiT window {}-{}: {} frames, {} steps in {:.2f} s ({})",
@@ -303,21 +304,20 @@ class Pipeline:
         np.save(ref, np.empty((0, session.timeline.latent_dim), np.float32), allow_pickle=False)
         frames = len(state["music_tokens"])
         log.info("whole-song DiT pass over {} frames starts", frames)
-        dit = self.call_audio(
-            "dit",
-            dict(
-                music_tokens=state["music_tokens"],
-                condition=state["condition"],
-                seed=seed,
-                reference=ref,
-                redo=0,
-                out=latent,
-                sampler=session.options["sampler"],
-                steps=session.options.get("steps"),
-                cfg_scale=session.options.get("cfg_scale"),
-                full_context=True,
-            ),
+        dit_req = dict(
+            music_tokens=state["music_tokens"],
+            condition=state["condition"],
+            seed=seed,
+            reference=ref,
+            redo=0,
+            out=latent,
+            sampler=session.options["sampler"],
+            steps=session.options.get("steps"),
+            cfg_scale=session.options.get("cfg_scale"),
+            shift=session.options.get("shift"),
+            full_context=True,
         )
+        dit = self.call_audio("dit", dit_req)
         session.emit("dit", start=0, end=frames, locked=0, redo=0, **dit)
         log.info(
             "whole-song DiT: {} frames, {} steps in {:.2f} s",
