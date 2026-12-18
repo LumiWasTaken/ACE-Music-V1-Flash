@@ -16,6 +16,7 @@
 | NVIDIA GPU, Linux | 언어 모델은 vLLM, DiT와 오디오 디코더는 PyTorch | 두 워커가 모두 GPU에 상주합니다. vLLM의 캐시 크기와 메모리 할당 비율은 그래픽 카드에 맞춰 설정됩니다(`--kv-cache-memory-bytes`, `--gpu-memory-utilization`). |
 | AMD GPU, Windows | 언어 모델은 캡처된 그래프를 사용하는 런타임, DiT와 오디오 디코더는 PyTorch | 4비트 언어 모델은 2.5 GiB입니다. RX 9060 XT에서 PyTorch의 ROCm 빌드로 측정했으며, C++ 빌드와 GGUF 변환이 필요하지 않습니다. |
 | AMD GPU, Linux | 언어 모델은 vLLM, DiT와 오디오 디코더는 PyTorch | 두 워커가 그래픽 카드 하나를 공유합니다. 서비스가 그래픽 카드에 맞춰 vLLM의 KV 캐시 크기와 메모리 할당 비율을 설정합니다(16 GiB 그래픽 카드에서는 2 GiB와 0.5). `--lm-backend nanovllm`은 ROCm 휠 없이 실행됩니다. |
+| Hygon DCU, Linux | 언어 모델은 vLLM의 DTK 빌드, DiT와 오디오 디코더는 PyTorch | 64 GB 카드에서 가중치 9.9 GB. `--lm-backend nanovllm`은 DTK vLLM 휠 없이 실행됩니다. [단계와 정밀도](HYGON_DCU.md). |
 | Moore Threads GPU, Linux | 언어 모델은 vLLM의 MUSA 빌드, DiT와 오디오 디코더는 PyTorch | 두 워커가 그래픽 카드 하나를 공유하며 공개된 DSpark 드래프트 모델을 기본으로 사용합니다. MTT S5000에서 언어 모델 가중치는 bfloat16 3.95 GiB, FP8 2.49 GiB이고 2.9 GB의 드래프트 모델이 추가됩니다. C++ 빌드와 GGUF 변환이 필요 없습니다. [단계와 정밀도](MUSA.md). |
 | 10 GB NVIDIA GPU, Windows 또는 Linux | 위와 같으며, `ACEMUSIC_LOW_VRAM=1`과 INT8 언어 모델 사용 | RTX 3080에서 4.2 GiB + 4.2 GiB를 동시에 사용합니다. |
 | 8 GB GPU | 위와 같으며, `--staged` 사용 | 한 번에 워커 하나가 4.2 GiB를 사용합니다(RTX 3080에서 에뮬레이션). |
@@ -62,7 +63,10 @@ cd ACE-Music-V1-Flash
 | NVIDIA GPU를 사용하는 Linux | `uv sync --extra pytorch --extra vllm` |
 | NVIDIA GPU를 사용하는 Windows | `uv sync --extra vllm`(Python 3.13) |
 | AMD GPU를 사용하는 Linux | 아래 명령 세 개(Python 3.14) |
-| AMD GPU를 사용하는 Windows | 아래 [Windows에서 AMD GPU 사용](#amd-gpu-on-windows) 참조(Python 3.14) || Moore Threads GPU를 사용하는 Linux | uv 추가 항목이 없습니다. 먼저 pip로 MUSA 환경을 준비하세요. [Moore Threads GPU(MUSA)](MUSA.md) 참고 || C++ 백엔드 | `uv sync`를 실행한 다음, 환경에 맞는 [미리 빌드된 C++ 프로그램](../acemusic/backend/README.md#run-the-c-backend)을 설치하고 GGUF 가중치를 준비합니다. |
+| AMD GPU를 사용하는 Windows | 아래 [Windows에서 AMD GPU 사용](#amd-gpu-on-windows) 참조(Python 3.14) |
+| Hygon DCU를 사용하는 Linux | uv 추가 항목이 없습니다. 먼저 pip로 DTK 환경을 준비하세요. [Hygon DCU](HYGON_DCU.md) 참고(Python 3.12, DTK 26.04에서는 3.11) |
+| Moore Threads GPU를 사용하는 Linux | uv 추가 항목이 없습니다. 먼저 pip로 MUSA 환경을 준비하세요. [Moore Threads GPU(MUSA)](MUSA.md) 참고 |
+| C++ 백엔드 | `uv sync`를 실행한 다음, 환경에 맞는 [미리 빌드된 C++ 프로그램](../acemusic/backend/README.md#run-the-c-backend)을 설치하고 GGUF 가중치를 준비합니다. |
 
 pip에서도 같은 선택적 의존성 그룹을 사용할 수 있습니다. 예: `pip install -e ".[mlx]"`.
 

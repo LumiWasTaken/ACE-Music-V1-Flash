@@ -12,6 +12,7 @@ The [README](../README.md#install) has the one-line install. This page covers wh
 | NVIDIA GPU, Linux | vLLM for the language model, PyTorch for the DiT and audio decoder | Both workers stay on the GPU. vLLM's cache and memory share are sized to the card (`--kv-cache-memory-bytes`, `--gpu-memory-utilization`). |
 | AMD GPU, Windows | the captured-graph runtime for the language model, PyTorch for the DiT and audio decoder | Language model 2.5 GiB at 4 bits, measured on an RX 9060 XT with the ROCm build of PyTorch; no C++ build and no GGUF conversion. |
 | AMD GPU, Linux | vLLM for the language model, PyTorch for the DiT and audio decoder | Both workers share the card. The service sizes vLLM's KV cache and memory share to the card (2 GiB and 0.5 of a 16 GiB one); `--lm-backend nanovllm` runs without the ROCm wheel. |
+| Hygon DCU, Linux | vLLM's DTK build for the language model, PyTorch for the DiT and audio decoder | 9.9 GB of weights on a 64 GB card; `--lm-backend nanovllm` runs without the DTK vLLM wheel. [Steps and precisions](HYGON_DCU.md). |
 | Moore Threads GPU, Linux | the MUSA build of vLLM for the language model, PyTorch for the DiT and audio decoder | Both workers share the card, and the released DSpark drafter is used by default. Language model weights 3.95 GiB at bfloat16 and 2.49 GiB at FP8, plus the 2.9 GB drafter, on an MTT S5000; no C++ build and no GGUF conversion. [Steps and precisions](MUSA.md). |
 | NVIDIA GPU with 10 GB, Windows or Linux | the same, with `ACEMUSIC_LOW_VRAM=1` and an INT8 language model | 4.2 GiB + 4.2 GiB at once on an RTX 3080 |
 | GPU with 8 GB | the same, with `--staged` | 4.2 GiB, one worker at a time (emulated on an RTX 3080) |
@@ -57,6 +58,7 @@ Then install the part that matches your machine. With [uv](https://docs.astral.s
 | Windows with an NVIDIA GPU | `uv sync --extra vllm` (Python 3.13) |
 | Linux with an AMD GPU | the three commands below (Python 3.14) |
 | Windows with an AMD GPU | [AMD GPU on Windows](#amd-gpu-on-windows) below (Python 3.14) |
+| Linux with a Hygon DCU | no uv extra: prepare the DTK environment with pip first, see [Hygon DCU](HYGON_DCU.md) (Python 3.12, or 3.11 on DTK 26.04) |
 | Linux with a Moore Threads GPU | no uv extra: prepare the MUSA environment with pip first, see [Moore Threads GPU (MUSA)](MUSA.md) |
 | C++ backend | `uv sync`, then install the matching [prebuilt C++ programs](../acemusic/backend/README.md#run-the-c-backend) and prepare the GGUF weights. |
 

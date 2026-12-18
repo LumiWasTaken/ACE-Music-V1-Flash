@@ -449,7 +449,13 @@ class LMStages:
             thread.start()
         while group is not None and (batch := group.next_batch()) is not None:
             try:
-                results = self.decode_rows(batch)
+                results = list(self.decode_rows(batch))
+                if len(results) != len(batch):
+                    raise RuntimeError(f"Batch decoder returned {len(results)} results for {len(batch)} requests")
+                # None is RowGroup's pending marker, not a completed decode.
+                results = [
+                    RuntimeError("Missing batch decode result") if result is None else result for result in results
+                ]
             except Exception as error:
                 traceback.print_exc()
                 results = [error] * len(batch)

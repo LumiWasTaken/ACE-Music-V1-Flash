@@ -188,7 +188,9 @@ class Pipeline:
             window = session.timeline.next_window(len(state["music_tokens"]), closed)
             if not window:
                 if closed:
-                    session.append(*session.timeline.finish())
+                    # A live Retake snapshots both the committed cursor and the PCM under this lock.
+                    with session.lock:
+                        session.append(*session.timeline.finish())
                 return
             if collect_condition is not None:
                 collect_condition()
@@ -449,16 +451,25 @@ class Pipeline:
         queues = [Queue() for _ in sessions]
 
         def route():
+            pending = set(range(len(queues)))
             try:
                 while (reply := lm.read()).get("event") != "group_end":
                     if "job" in reply:
-                        queues[reply.pop("job")].put(reply)
+                        index = reply.pop("job")
+                        if reply.get("event") in ("result", "error"):
+                            pending.discard(index)
+                        queues[index].put(reply)
                     else:
-                        for queue in queues:  # an error before any song started
-                            queue.put(dict(reply))
+                        for index in pending:  # an error before any song started
+                            queues[index].put(dict(reply))
+                        if reply.get("event") == "error":
+                            pending.clear()
+                # A dropped or unreadable terminal message must not strand a song's consumer.
+                for index in pending:
+                    queues[index].put(RuntimeError(f"Language model group ended without a result for job {index}"))
             except Exception as error:
-                for queue in queues:
-                    queue.put(error)
+                for index in pending:
+                    queues[index].put(error)
 
         reader = Thread(target=route, daemon=True)
         reader.start()

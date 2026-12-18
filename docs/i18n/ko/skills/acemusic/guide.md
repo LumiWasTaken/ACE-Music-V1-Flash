@@ -2,7 +2,7 @@
 name: acemusic
 description: ACE Music V1 Flash와 `acemusic` 명령줄을 사용하여 로컬 컴퓨터에서 텍스트 설명과 선택 사항인 가사로 완성된 곡(48 kHz 스테레오, 최대 10분)을 생성합니다. 기존 곡의 커버 제작(멜로디와 코드는 유지하고 스타일과 보컬 변경), 특정 지점부터 곡 다시 생성, 로컬 곡 라이브러리 관리(업로드, 목록 조회, 상세 조회, 내보내기, 편집)도 지원합니다. 사용자가 노래나 연주곡을 만들거나 작곡, 생성, 커버해 달라고 요청하거나 ACE Music 곡을 관리하려고 할 때 사용합니다. 기존 오디오 파일 편집(믹싱, 자르기, 효과), 음성 또는 텍스트 음성 변환에는 사용하지 않습니다.
 metadata:
-  version: "0.3.0"
+  version: "0.3.1"
   repository: https://github.com/ACE-Music/ACE-Music-V1-Flash
 ---
 

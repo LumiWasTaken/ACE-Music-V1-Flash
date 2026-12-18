@@ -182,6 +182,7 @@ Claude Code では、`/plugin marketplace add ACE-Music/ACE-Music-V1-Flash`、�
 | [仕組み](docs/HOW_IT_WORKS.md) | 3 つのモデル、ループ型 Transformer、ストリーミング |
 | [評価結果](docs/RESULTS.md) と [再現方法](docs/REPRODUCE.md) | 品質と速度に関するすべての表、YuE2 論文の各行、プロンプト、シード、評価器 |
 | [マシンのベンチマーク](docs/PROFILE.md) | `acemusic profile` と結果の読み方 |
+| [Hygon DCU](docs/HYGON_DCU.md) | DTK 環境を手動で準備する方法：PyTorch、Triton、vLLM、およびこのカードで使える精度 |
 | [開発](docs/DEVELOPMENT.md) | ソースからのビルド、フォルダー構成、テスト、内部インターフェース |
 | [謝辞とサードパーティコード](docs/ACKNOWLEDGEMENTS.md) | このモデルの基盤となった研究や技術と、同梱コードのライセンス |
 

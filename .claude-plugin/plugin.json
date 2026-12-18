@@ -1,7 +1,7 @@
 {
   "name": "acemusic",
   "description": "Make songs on your own computer with ACE Music V1 Flash: from a description and lyrics, covers of existing songs, and the local song library, through the acemusic command.",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "author": {"name": "ACE Studio"},
   "repository": "https://github.com/ACE-Music/ACE-Music-V1-Flash",
   "keywords": ["music", "song", "generation", "cover", "local"]

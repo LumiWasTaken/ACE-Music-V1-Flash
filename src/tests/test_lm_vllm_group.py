@@ -86,6 +86,22 @@ def music_state():
     return {"stage": "music", "prefix": [1, 2, 3], "ids": [], "music_tokens": []}
 
 
+class SyncCancellationTest(unittest.TestCase):
+    def test_abort_receives_one_complete_request_id(self):
+        # The synchronous vLLM fallback iterates the IDs it receives (#84).
+        model = object.__new__(AceMusicFlashLoopLM)
+        model.loop = None
+        model.engine = Mock()
+        model.engine.has_unfinished_requests.return_value = True
+        cancel = Cancel(Path("unused"))
+        cancel.set()
+
+        with self.assertRaises(Paused):
+            list(model.outputs("song-123", {}, {}, cancel))
+        model.engine.step.assert_not_called()
+        model.engine.abort_request.assert_called_once_with(["song-123"])
+
+
 class VLLMGroupTest(unittest.TestCase):
     def setUp(self):
         self.engine = FakeAsyncLLM()

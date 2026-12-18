@@ -19,8 +19,14 @@ import time
 from pathlib import Path
 from typing import Any
 
-import faiss
-import librosa
+try:
+    import faiss
+except ImportError:
+    faiss = None  # type: ignore[assignment]
+try:
+    import librosa
+except ImportError:
+    librosa = None  # type: ignore[assignment]
 import numpy as np
 import scipy.ndimage
 import scipy.signal
@@ -1351,6 +1357,8 @@ def ensure_rvc_v2_voice_trained(
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
+    if faiss is None:
+        raise RuntimeError("faiss-cpu is required to build RVC feature indices (pip install 'acemusic[studio]')")
     big_npy = np.concatenate(all_index_feats, axis=0)
     n_ivf = min(int(16 * np.sqrt(len(big_npy))), max(1, len(big_npy) // 39))
     if n_ivf <= 1 or len(big_npy) < 80:
@@ -1686,7 +1694,7 @@ def convert_vocal_stem_rvc_v2_48k(
     net_g.load_state_dict({k: v.float() for k, v in raw_w.items()}, strict=True)
     net_g = net_g.eval().to(device)
 
-    index = faiss.read_index(meta["index_path"]) if (eff_index > 0.01 and Path(meta["index_path"]).is_file()) else None
+    index = faiss.read_index(meta["index_path"]) if (faiss is not None and eff_index > 0.01 and Path(meta["index_path"]).is_file()) else None
     big_npy = index.reconstruct_n(0, index.ntotal) if index is not None else None
 
     cv_ext = ContentVec768Extractor(base["contentvec_dir"], device=device)

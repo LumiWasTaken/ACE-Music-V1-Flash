@@ -36,8 +36,8 @@ def take_turns(dit, decoder, device):
     """Low-VRAM mode: only one of the DiT and the audio decoder is on the GPU at a time.
 
     The two models alternate for every window, so each waits in host memory while the
-    other runs. PCM leaves the GPU chunk by chunk and the allocator's cache is returned
-    after each chunk: one chunk's activations are about 3 GiB.
+    other runs. PCM leaves the GPU chunk by chunk. On NVIDIA, the capped allocator
+    can reuse the freed blocks until this request ends.
     """
     import torch
 
@@ -76,10 +76,18 @@ def take_turns(dit, decoder, device):
             dit_weights.leave()
             gpu_api(device.type).empty_cache()
             decoder_weights.enter()
-            for piece in decoder.iter_pcm(latent, start_sample=start_sample):
-                piece = piece.float().cpu()
-                gpu_api(device.type).empty_cache()
-                yield piece
+            # ROCm also uses the "cuda" device type. Preserve its per-chunk release.
+            reuse = device.type == "cuda" and torch.version.cuda is not None and torch.version.hip is None
+            try:
+                for piece in decoder.iter_pcm(latent, start_sample=start_sample):
+                    piece = piece.float().cpu()
+                    if not reuse:
+                        gpu_api(device.type).empty_cache()
+                    yield piece
+            finally:
+                # A first-packet request can close the generator after just one yield.
+                if reuse:
+                    gpu_api(device.type).empty_cache()
 
         @classmethod
         def decode(cls, latent, *, start_sample=0, enable_refiner=None):

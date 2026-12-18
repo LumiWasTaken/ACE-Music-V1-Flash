@@ -184,6 +184,7 @@ npx skills add ACE-Music/ACE-Music-V1-Flash
 | [工作原理](docs/HOW_IT_WORKS.md) | 三个模型、循环 Transformer、流式生成 |
 | [评测结果](docs/RESULTS.md)与[结果复现](docs/REPRODUCE.md) | 全部质量与速度表格、YuE2 论文中的数据行、提示词、随机种子和评分工具 |
 | [为你的电脑测速](docs/PROFILE.md) | `acemusic profile` 的用法与结果解读 |
+| [海光 DCU](docs/HYGON_DCU.md) | 手动准备 DTK 环境：PyTorch、Triton 与 vLLM，以及这张卡支持的精度 |
 | [开发](docs/DEVELOPMENT.md) | 从源码构建、目录结构、测试和内部接口 |
 | [致谢与第三方代码](docs/ACKNOWLEDGEMENTS.md) | 本模型所依托的工作，以及所含代码的许可证 |
 

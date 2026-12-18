@@ -6,6 +6,16 @@ Notable changes to ACE Music V1 Flash. Versions follow [Semantic Versioning](htt
 
 <a id="unreleased"></a>
 
+## 0.3.1
+
+- Playback processes finished audio in four-second blocks to keep temporary memory use down. On NVIDIA GPUs, low-VRAM mode reuses decoder buffers within each request and releases unused blocks when the request ends.
+- The player skips redundant waveform and library updates. The playback bar now glows steadily while a song plays.
+- Browsers that reject 48 kHz output or cannot load the audio worklet can fall back to the device sample rate or buffered playback. Seeking in buffered mode reuses audio already received. Waiting for playback permission no longer stalls song updates.
+- When a batch returns incomplete results, affected songs now report an error instead of leaving the queue waiting. Audio Retake reads only the prefix and overlap it needs.
+- Flash accounts for the selected NVIDIA card when choosing a plan. NanoVLLM now rounds the window penalty like PyTorch on CUDA.
+- Playback no longer queues behind exports or score transcription. If Web Audio is silent, open the system player on a completed or stopped song to listen to an MP3.
+- Narrow touch screens keep playback controls in view. Controls use the selected language while the score renderer loads. Uploaded songs show their duration and any tempo, meter and key available in the score.
+
 ## 0.3.0
 
 - Create songs, speech and sound effects in one workspace. Browse the optional audio.cpp catalog by family, language and size. Review licenses before downloading and in the model menu.

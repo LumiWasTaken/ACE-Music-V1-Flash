@@ -341,6 +341,23 @@ class WindowPenalty(unittest.TestCase):
         stand.penalize(logits, history, 1.05, 64)
         self.assertTrue(torch.equal(logits, before))
 
+    def test_device_penalty_rounds_like_torch_on_a_narrowed_head(self):
+        import torch
+
+        from acemusic.backend.pytorch import lm_nanovllm
+
+        if not torch.cuda.is_available() or lm_nanovllm.triton is None:
+            raise unittest.SkipTest("the single-launch penalty needs triton and a GPU")
+        row_of = {70000: 0, 70001: 1, 70002: 2}
+        stand = self.stand(row_of, torch.device("cuda"))
+        # The first quotient differs by one float32 ULP with approximate division on CUDA.
+        logits = torch.tensor([0.38336384296417236, -0.5, 3.0], device="cuda")
+        history = []
+        for token in (70000, 70001, 70002, 70002, 79999, 70000, 70001):
+            history.append(token)
+            expected = self.previous_branch(logits, history, 1.05, 5, row_of)
+            self.assertTrue(torch.equal(stand.penalize(logits, history, 1.05, 5), expected))
+
     def test_it_matches_the_narrowing_branch_and_drops_unscored_ids(self):
         import torch
 

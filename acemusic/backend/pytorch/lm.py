@@ -178,6 +178,31 @@ def configure_architecture(config, *, architecture, injection_path, vocab_split_
     return config
 
 
+def amd_backbone_available():
+    """Whether this vLLM ships the ROCm Qwen3.5 backbone ``lm_loop_rocm`` builds its class on.
+
+    ``vllm.models.qwen3_5`` is a package vLLM first ships in 0.34. A ROCm build from before it
+    carries Qwen3.5 in ``vllm.model_executor.models`` but not that package, so ``lm_loop_rocm``
+    leaves ``AceAmdFlashLoop2`` undefined and registering that architecture would fail to resolve
+    it when the worker loads the model.
+    """
+    try:
+        return importlib.util.find_spec("vllm.models.qwen3_5.amd.model") is not None
+    except (ImportError, AttributeError, ValueError):
+        # find_spec imports the parent packages, and raises rather than returning None when
+        # one of them is missing.
+        return False
+
+
+def rocm_architecture():
+    """The model class to register on ROCm: the AMD backbone where this vLLM has it.
+
+    The native adapter needs only ``vllm.model_executor.models.qwen3_5``, which those earlier
+    builds do ship, so it stands in and the engine still starts.
+    """
+    return AMD_ARCHITECTURE if amd_backbone_available() else NATIVE_ARCHITECTURE
+
+
 class AceMusicFlashLoopLM(LMStages):
     """Use the release's shared plan → ABC → music-token session protocol with a native vLLM engine.
 
@@ -242,7 +267,7 @@ class AceMusicFlashLoopLM(LMStages):
         self.musa = _is_musa(current_platform)
         options = {}
         if current_platform.is_rocm():
-            architecture = AMD_ARCHITECTURE
+            architecture = rocm_architecture()
             os.environ.setdefault("VLLM_USE_BREAKABLE_CUDAGRAPH", "1")
             backend = _rocm_attention_backend()
             if backend is not None:

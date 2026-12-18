@@ -15,6 +15,8 @@
   </style>
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/model-picker.css">
+  <link rel="modulepreload" href="/i18n.js">
+  <link rel="modulepreload" href="/translations.js">
 </head>
 <body>
   <section id="file-launch">
@@ -258,7 +260,14 @@
             </div>
           </div>
         </div>
-        <span id="frontier" class="figures"></span>
+        <div class="listening-tools">
+          <span id="frontier" class="figures"></span>
+          <details id="native-player" hidden>
+            <summary data-i18n="player.native">没有声音？试试系统播放器</summary>
+            <span id="native-status" role="status"></span>
+            <audio id="native-audio" controls hidden data-i18n-attr="aria-label:now.play"></audio>
+          </details>
+        </div>
         <div class="song-place" id="song-place" hidden>
           <label><span data-i18n="library.workspace">工作区</span><select id="song-workspace"></select></label>
           <details class="menu" id="song-playlists"><summary data-i18n="song.playlists">歌单</summary><div class="menu-items" id="song-playlist-items"></div></details>
@@ -675,9 +684,13 @@
       <button id="replay" class="rate" disabled data-i18n-attr="aria-label:now.replay;title:now.replay"></button>
     </div>
   </footer>
+  <script src="/locale.js"></script>
+  <script type="module">
+    import {applyStatic} from "/i18n.js";
+    applyStatic();
+  </script>
   <script src="/abcjs.js" defer></script>
   <script src="/licenses.js"></script>
-  <script src="/locale.js"></script>
   <script type="module" src="/app.js"></script>
 </body>
 </html>

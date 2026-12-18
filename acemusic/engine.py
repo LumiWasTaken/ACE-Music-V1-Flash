@@ -197,7 +197,7 @@ class Executor:
         self.thread = None
         self.lock = Lock()
         self.media_lock = Lock()
-        # PCM requests share media_lock. Cache only the scalar gain, never a mapped file.
+        # One playback worker owns the scalar gains. Never cache a mapped file.
         self.playback_gains = {}
         self.warmup_started = perf_counter()
         self.warmup_finished = None
@@ -575,6 +575,10 @@ class Executor:
                 self.thread = Thread(target=self.bootstrap)
                 self.thread.start()
             return {"accepted": True}
+        if op == "pcm":
+            # Each range reads committed samples and has its own destination file.
+            # An export or transcription can hold media_lock for minutes.
+            return self.media(op, data)
         with self.media_lock:
             return self.media(op, data)
 
@@ -791,8 +795,8 @@ class Executor:
         # These are computations over Rust-selected files, with no library/settings writes.
         from .audio_output import (
             committed_pcm,
-            processed_range,
             write_audio,
+            write_pcm_range,
         )
         from .cover.library import SheetSage2, decode_audio, read_tags, environment_python
         from .artwork import cover_pixels, png
@@ -834,14 +838,9 @@ class Executor:
             write_audio(audio, path, data["format"])
             return {"file": path.name}
         if op == "pcm":
-            start, end = data["start"], data["end"]
-            if data["track"] and len(audio):
-                gain = self._playback_gain(recording, audio)
-                samples = processed_range(audio, start, end, gain)
-            else:
-                samples = audio[start:end]
+            gain = self._playback_gain(recording, audio) if data["track"] and len(audio) else None
             path = directory / data["file"]
-            samples.astype("<f4").tofile(path)
+            write_pcm_range(audio, path, data["start"], data["end"], gain)
             return {"file": path.name}
         if op == "cover":
             path = directory / data["file"]
@@ -985,6 +984,9 @@ def main():
         executor.thread.start()
     # Bound slow media work separately, leaving cancellation input responsive during transcription.
     slow = ThreadPoolExecutor(max_workers=2, thread_name_prefix="media")
+    # Keep playback available even when both media workers are occupied. Serialize
+    # ranges so a cold song computes its gain once and only one PCM block is mixed at a time.
+    playback = ThreadPoolExecutor(max_workers=1, thread_name_prefix="playback")
 
     def respond(message):
         try:
@@ -1009,11 +1011,12 @@ def main():
                 raise ValueError("Incompatible engine protocol")
             if message["op"] == "shutdown":
                 break
-            if message["op"] in {
+            if message["op"] == "pcm":
+                playback.submit(respond, message)
+            elif message["op"] in {
                 "cover_check",
                 "upload",
                 "export",
-                "pcm",
                 "cover",
                 "score",
                 "initialize",
@@ -1032,6 +1035,7 @@ def main():
         with executor.lock:
             for computation in executor.executions.values():
                 computation.request_cancel()
+        playback.shutdown(wait=True)
         slow.shutdown(wait=True)
         executor.close()
 

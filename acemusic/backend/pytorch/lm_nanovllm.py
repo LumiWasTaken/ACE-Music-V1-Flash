@@ -75,7 +75,9 @@ if triton is not None:
         address = tl.where(apply, row, 0)
         value = tl.load(logits_ptr + address, mask=apply, other=0.0)
         factor = tl.load(table_ptr + count, mask=apply, other=1.0)
-        tl.store(logits_ptr + address, tl.where(value < 0, value * factor, value / factor), mask=apply)
+        # Triton's default division can miss PyTorch's float32 quotient by one ULP on CUDA.
+        scaled = tl.where(value < 0, value * factor, tl.div_rn(value, factor))
+        tl.store(logits_ptr + address, scaled, mask=apply)
 
 
 log = get_logger("lm/nanovllm")

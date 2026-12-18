@@ -91,7 +91,6 @@ const ICON={
   restart:'<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h5M4.6 9A8 8 0 1 1 4 13"/></svg>',
   next:'<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M16.500 5H19v14h-2.500zM4 5l11 7-11 7z"/></svg>',
 };
-// While a song plays, the play bar glows with its low frequencies.
 const motion=$("reduce-motion");
 motion.checked=window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 try {
@@ -127,25 +126,14 @@ motion.onchange=()=>{
 };
 motionPreference();
 
-let pulsing=false, glow=0;
-function pulse() {
-  if(pulsing || motion.checked || $("settings-dialog").open) return;
-  pulsing=true;
-  const frame=()=>{
-    if(motion.checked || $("settings-dialog").open) {
-      pulsing=false;
-      glow=0;
-      document.querySelector(".playbar").style.removeProperty("--pulse");
-      return;
-    }
-    const level=player.requested ? Math.min(1,Math.max(0,(player.bass()-0.45)/0.5)) : 0;
-    // Rise at once with a hit, fall back slowly.
-    glow=level>glow ? level : glow*0.9;
-    document.querySelector(".playbar").style.setProperty("--pulse",glow.toFixed(3));
-    if(player.requested || glow>0.01) requestAnimationFrame(frame); else pulsing=false;
-  };
-  requestAnimationFrame(frame);
+// Position reports are frequent. Leave unchanged controls and labels alone.
+function setText(element, text) {
+  if (element.textContent!==text) element.textContent=text;
 }
+function setFlag(element, name, value) {
+  if (element[name]!==value) element[name]=value;
+}
+
 // The glow takes the colour of the brightest, most saturated part of the cover.
 $("bar-cover").onload=()=>{
   const canvas=document.createElement("canvas"), context=canvas.getContext("2d");
@@ -200,29 +188,40 @@ function showGenerate() {
 }
 // Set when a cover was clicked: play as soon as the song's first audio is here.
 let autoplay=false;
+// The song and play state the play bar and the covers show.
+let shownPlaying="";
 function showAudio(state, position, frontier) {
   audioView=[state,position,frontier];
   const isReady = frontier > 0;
-  $("play").disabled = !isReady;
-  $("replay").disabled = !isReady;
-  $("back-audio").disabled = !isReady;
-  $("seek").disabled = !isReady;
+  setFlag($("play"),"disabled",!isReady);
+  setFlag($("replay"),"disabled",!isReady);
+  setFlag($("back-audio"),"disabled",!isReady);
+  setFlag($("seek"),"disabled",!isReady);
   // Replacing the icon under the pointer between press and release would swallow the click.
   const icon = player.requested ? "pause" : "play";
   if ($("play").dataset.icon !== icon) { $("play").dataset.icon = icon; $("play").innerHTML = ICON[icon]; }
-  if (player.requested) pulse();
-  // The cover of the song that is playing shows a pause mark.
-  document.querySelectorAll(".cover-play").forEach((button)=>{
-    button.dataset.playing=String(button.dataset.session===active?.id && player.requested);
-  });
-  $("audio-state").textContent = isReady ? t("player."+state) : t(planOnly(active)?"sampling.plan":active?"now.waiting":"now.empty");
-  $("clock").textContent = clock(position);
-  $("clock-total").textContent = clock(frontier);
-  $("seek").style.setProperty("--played",`${frontier ? 100*position/frontier : 0}%`);
-  $("frontier").textContent = isReady ? t("now.playable",{seconds:frontier.toFixed(1)}) : "";
-  if (!seeking) { $("seek").max=frontier; $("seek").value=position; }
-  $("cut").max=frontier;
-  $("retake").disabled=wholeSongModel()||!modelReady||!isReady;
+  // The cover of the song that is playing shows a pause mark. Library rows built later
+  // set their own mark.
+  const now=`${active?.id}:${player.requested}`;
+  if (now!==shownPlaying) {
+    shownPlaying=now;
+    document.querySelector(".playbar").dataset.playing=String(player.requested);
+    document.querySelectorAll(".cover-play").forEach((button)=>{
+      button.dataset.playing=String(button.dataset.session===active?.id && player.requested);
+    });
+  }
+  setText($("audio-state"), isReady ? t("player."+state) : t(planOnly(active)?"sampling.plan":active?"now.waiting":"now.empty"));
+  setText($("clock"), clock(position));
+  setText($("clock-total"), clock(frontier));
+  const played=`${frontier ? (100*position/frontier).toFixed(1) : 0}%`;
+  if ($("seek").style.getPropertyValue("--played")!==played) $("seek").style.setProperty("--played",played);
+  setText($("frontier"), isReady ? t("now.playable",{seconds:frontier.toFixed(1)}) : "");
+  if (!seeking) {
+    if (Number($("seek").max)!==frontier) $("seek").max=frontier;
+    if (Number($("seek").value)!==position) $("seek").value=position;
+  }
+  if (Number($("cut").max)!==frontier) $("cut").max=frontier;
+  setFlag($("retake"),"disabled",wholeSongModel()||!modelReady||!isReady);
   buffering("audio",state);
   if (state==="playing") mark("audio_first_render");
   if (state==="playing" && active) hearing(active.id);
@@ -294,6 +293,65 @@ function onScore(model, edited) {
 const player = new AudioPlayer($("waveform"), showAudio);
 const score = new Score($("roll"),showScore,onScore,error);
 const scoreWorker = new Worker("/score-worker.js");
+
+// Some mobile browsers report a running AudioContext even when its output is silent.
+// Only export an MP3 on request. A blob lets the system player seek without making
+// byte-range requests against the service's one-shot download endpoint.
+function setupNativePlayback() {
+  const panel = $("native-player");
+  const audio = $("native-audio");
+  const status = $("native-status");
+  let request, url;
+
+  function clear() {
+    request?.abort();
+    request = null;
+    status.textContent = "";
+    audio.hidden = true;
+    if (url) {
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+      URL.revokeObjectURL(url);
+      url = null;
+    }
+  }
+
+  // The native controls require a deliberate tap. Never start both outputs.
+  audio.onplay = () => {
+    if (url && !audio.paused) {
+      autoplay = false;
+      player.pause();
+    }
+  };
+  player.beforePlay = () => {
+    if (!audio.paused) audio.pause();
+  };
+  panel.ontoggle = async () => {
+    clear();
+    if (!panel.open || panel.hidden || !active) return;
+    const current = new AbortController();
+    request = current;
+    status.textContent = t("player.preparing");
+    try {
+      const response = await fetch(`/api/sessions/${active.id}/mp3`, {signal:current.signal});
+      if (!response.ok) throw new Error(t("error.request", {status:response.status}));
+      const blob = await response.blob();
+      if (current.signal.aborted) return;
+      url = URL.createObjectURL(blob);
+      audio.src = url;
+      audio.hidden = false;
+      status.textContent = "";
+    } catch (e) {
+      if (!current.signal.aborted) status.textContent = e.message;
+    }
+  };
+  return () => {
+    panel.open = false;
+    clear();
+  };
+}
+const resetNativePlayback = setupNativePlayback();
 
 function requestScore(source, closed, token) {
   if (!source || score.edited || (score.finished && score.source===source)) return;
@@ -380,6 +438,8 @@ function setupVolume() {
     button.dataset.level = !level ? "off" : level <= 50 ? "low" : "high";
     mute.setAttribute("aria-pressed", String(level === 0));
     player.setVolume(level / 100);
+    $("native-audio").muted = level === 0;
+    $("native-audio").volume = level / 100;
     score.setVolume(level / 100);
   }
   function change(level) {
@@ -1164,6 +1224,8 @@ function changeState(state) {
   const busy=["queued","running","pausing"].includes(state);
   showGenerate();
   $("delete-song").disabled=!active||busy;
+  $("native-player").hidden = !active || $("download-box").hidden ||
+    !["complete","stopped"].includes(state) || !(player.frontier > 0 || active.samples > 0);
   $("initialize-model").disabled=busy||!modelReady;
   $("weight-bits").disabled=busy||!modelReady;
   $("pause").disabled=!modelReady||(state!=="paused"&&state!=="running");
@@ -1220,6 +1282,38 @@ function setMetadata(metadata) {
   // The language model may rewrite the description; show what the song was made from.
   if(metadata.caption) $("song-caption").textContent=metadata.caption;
 }
+// Uploads have no generated plan. Use the saved ABC and audio length both
+// after transcription and on replay, without turning them into model inputs.
+function showUploadMetadata(version, abc, seconds) {
+  if (!version.options?.upload || active!==version) return;
+  if (Number.isFinite(seconds) && seconds>0) version.uploadSeconds=seconds;
+  const values={duration:version.uploadSeconds};
+  for (const line of abc.split(/\r?\n/)) {
+    const field=line.split("%",1)[0].trim();
+    if (!field) continue;
+    if (!/^[A-Za-z]:/.test(field)) break;
+    const meter=field.match(/^M:\s*([1-9]\d*\/[1-9]\d*)$/);
+    if (meter) values.timesignature=meter[1];
+    const tempo=field.match(/^Q:\s*(?:(\d+)\/(\d+)\s*=\s*)?(\d+(?:\.\d+)?)$/);
+    if (tempo) {
+      const bpm=Number(tempo[3])*(tempo[1] ? 4*tempo[1]/tempo[2] : 1);
+      if (Number.isFinite(bpm) && bpm>0) values.bpm=Number(bpm.toFixed(1));
+    }
+    if (field.startsWith("K:")) {
+      const key=field.match(/^K:\s*([A-G])([#b]?)\s*(m|min|minor|maj|major)?$/);
+      if (key) {
+        const mode=["m","min","minor"].includes(key[3])?"minor":"major";
+        values.keyscale=key[1]+key[2].replace("b","♭")+" "+mode;
+      }
+      break;
+    }
+  }
+  for (const key of metadataCells.keys()) {
+    const given=version.options[key] ?? version.plan?.[key];
+    if (given!=null && given!=="") values[key]=given;
+  }
+  setMetadata(values);
+}
 function showLyrics() {
   // An uploaded song's description and lyrics are written by the user, in place.
   const editable=Boolean(active?.options?.upload);
@@ -1248,6 +1342,14 @@ for(const [id,key] of [["song-caption","caption"],["song-lyrics","lyrics"]]) {
 // The states a song stays in until someone acts on it.
 const SETTLED=["complete","paused","stopped","failed"];
 
+// Audio permissions may be delayed or denied. Keep receiving the song either way.
+function startPlayback(token) {
+  autoplay=false;
+  player.setPlaying(true).catch((e)=>{
+    if (token===epoch) error(e.message);
+  });
+}
+
 // While catching up, the page follows the server's current status. Old status
 // events still finish the audio stream, but must not change the controls.
 async function consume(event, version, token, replay=false) {
@@ -1257,8 +1359,9 @@ async function consume(event, version, token, replay=false) {
       changeState(event.status);
     }
     // A song that ended or paused before its first window was complete plays what it has.
-    if (autoplay&&event.status!=="running"&&player.frontier>0) { autoplay=false; player.toggle(); }
+    if (autoplay&&event.status!=="running"&&player.frontier>0) startPlayback(token);
     if (event.status==="complete"||event.status==="stopped") {
+      if(version.options?.upload) showUploadMetadata(version,rawABC,event.samples/48000);
       player.finish();
       // The finished song gets its final cover, drawn from its audio.
       api(`/api/sessions/${version.id}`).then((response)=>response.json()).then((saved)=>{
@@ -1294,10 +1397,12 @@ async function consume(event, version, token, replay=false) {
       $("score-panel").scrollIntoView({behavior:motion.checked?"instant":"smooth",block:"start"});
     }
     rawABC=event.text.replace(/<\/?a?b?c?$/,"");
+    if(version.options?.upload) showUploadMetadata(version,rawABC);
     requestScore(rawABC,false,token);
   }
   if (event.event==="abc_final") {
     rawABC=event.text;
+    if(version.options?.upload) showUploadMetadata(version,rawABC);
     requestScore(rawABC,true,token);
   }
   if (event.event==="stage_end") {
@@ -1350,8 +1455,7 @@ async function consume(event, version, token, replay=false) {
       player.append(start,end,values);
       showAudio(player.state,player.position,player.frontier);
       if(autoplay && startsPlayback(event,windowDecoded,end===event.end,version.options.model)) {
-        autoplay=false;
-        await player.toggle();
+        startPlayback(token);
       }
     }
     if (!event.retained) mark("audio_playable");
@@ -1439,6 +1543,7 @@ function displayVersion(version, fresh=false) {
   scoreTranscribed=false;
   clearTimeout(scoreTimer); scoreTimer=undefined;
   scorePending=undefined;
+  resetNativePlayback();
   player.reset(); score.reset();
   score.batch=version?.options.score_batch||4;
   score.cap=version?.options.max_duration;
@@ -2301,7 +2406,6 @@ function renderText() {
   if(mode==="live") loadHistory();
 }
 $("language").onchange=()=>{ setLanguage($("language").value); renderText(); };
-applyStatic();
 showAudio(...audioView);
 drawTimeline();
 secureAudioNotice();
@@ -2416,6 +2520,7 @@ async function songScore(id, retry) {
   const body=await response.json().catch(()=>({}));
   if(response.status===409&&body.install) { error(""); askInstall(retry); return null; }
   if(!response.ok) throw new Error(body.error||t("error.request",{status:response.status}));
+  if(active?.id===id && active.options?.upload) showUploadMetadata(active,body.abc,body.seconds);
   return body;
 }
 // "Cover" on the current song: show its score, transcribing it first when it has none.

@@ -346,6 +346,51 @@ test('stage counters follow the active song and never invent a percentage for au
   assert.equal(ctx.$('generation-progress').hidden, true);
 });
 
+function uploadPage() {
+  const ctx = page(async () => json({ song: {} }));
+  ctx.active.options = { upload: 'track.wav' };
+  ctx.metadataCells = new Map(['bpm', 'keyscale', 'timesignature', 'duration', 'language'].map(key => [key, {}]));
+  Object.assign(ctx, { clock: String, rawABC: '', submitted: 0, requestScore() {} });
+  vm.runInContext(section('function metaText(', 'function showLyrics(') +
+    section('async function songScore(', 'async function showSongScore('), ctx);
+  return ctx;
+}
+
+test('saved upload events restore the initial score header and recorded length without a new plan', async () => {
+  const ctx = uploadPage();
+  await ctx.consume({event:'status', status:'complete', samples:48000*92}, ctx.active, 1, true);
+  const text = 'X:1\nM:6/8\nQ:3/8=60\nK:Bbm % intro\nCDEF|\nK:C\nQ:1/4=180';
+  await ctx.consume({event:'abc', text}, ctx.active, 1, true);
+  assert.deepEqual([...ctx.metadataCells.values()].map(cell => cell.textContent), ['90','B♭ min','6/8','92','—']);
+  assert.equal(ctx.active.plan, undefined);
+  assert.deepEqual(ctx.active.options, {upload:'track.wav'});
+});
+
+test('score replies preserve manual values and never update another song', async () => {
+  const ctx = uploadPage();
+  ctx.active.options.bpm = 98;
+  ctx.active.options.language = 'en';
+  ctx.$('song-caption').textContent = 'editing';
+  ctx.fetch = async () => ({ok:true, ...json({abc:'M:3/8\nQ:120\nK:F#', seconds:115})});
+  await ctx.songScore('A');
+  assert.deepEqual([...ctx.metadataCells.values()].map(cell => cell.textContent), ['98','F# maj','3/8','115','EN']);
+  assert.equal(ctx.$('song-caption').textContent, 'editing');
+  const late = ctx.songScore('A');
+  ctx.active = {id:'B', options:{upload:'next.wav'}};
+  ctx.showUploadMetadata(ctx.active, 'M:0/8\nQ:1/0=100\nK:Ddor', 0);
+  await late;
+  assert.ok([...ctx.metadataCells.values()].every(cell => cell.textContent === '—'));
+});
+
+test('a generated song keeps its own metadata when transcribed', async () => {
+  const ctx = uploadPage();
+  ctx.active.options = {abc:false};
+  ctx.metadataCells.get('bpm').textContent = '75';
+  ctx.fetch = async () => ({ok:true, ...json({abc:'Q:1/4=150\nK:C', seconds:20})});
+  await ctx.songScore('A');
+  assert.equal(ctx.metadataCells.get('bpm').textContent, '75');
+});
+
 test('Generate audio from a transcribed score makes a cover, not an ABC Retake', () => {
   const ctx = vm.createContext({ active: null });
   vm.runInContext(section('let scoreShown=false;', 'function showScoreActions('), ctx);
@@ -481,4 +526,17 @@ test('desktop inputs travel in the fragment and browsers keep blob downloads', (
       assert.equal(clicked, 'blob:local');
     }
   }
+});
+
+test('autoplay waiting for permission does not block the next PCM range', async () => {
+  const ctx = page(async () => ({ arrayBuffer: async () => new ArrayBuffer(8) }));
+  ctx.autoplay = true;
+  ctx.windowDecoded = true;
+  ctx.active.options = {};
+  ctx.startsPlayback = () => true;
+  let attempts = 0;
+  ctx.player.setPlaying = () => { attempts++; return new Promise(() => {}); };
+  await ctx.consume({ event: 'audio', start: 0, end: 960000 }, ctx.active, ctx.epoch);
+  assert.equal(attempts, 1);
+  assert.deepEqual(ctx.player.chunks, [[0, 480000], [480000, 960000]]);
 });

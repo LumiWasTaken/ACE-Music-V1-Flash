@@ -1,5 +1,6 @@
 """Ensure resumed versions keep real token IDs and immutable PCM."""
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 from queue import Queue
@@ -101,6 +102,73 @@ class SessionTests(unittest.TestCase):
             self.assertNotIn("lm_complete", branch.state)
             self.assertEqual(branch.pcm.read_bytes(), parent.pcm.read_bytes()[: 200 * SAMPLES_PER_FRAME * 8])
             self.assertEqual(len(saved.state["music_tokens"]), frames)
+
+    def test_retake_maps_the_source_and_does_not_pin_it_after_return(self):
+        with TemporaryDirectory() as path:
+            root = Path(path)
+            song = Session(root, validate_options({"caption": "piano"}))
+            frames = CONTEXT + 60
+            song.state = {
+                "stage": "music",
+                "ids": [2001] * frames,
+                "music_tokens": [1] * frames,
+                "music_id_range": [2000, 34767],
+            }
+            song.timeline.latent = np.zeros((frames, 128), np.float32)
+            empty = song.fork(root, 2, 0)
+            self.assertEqual(empty.timeline.pending.shape, (0, 2))
+            self.assertFalse(any(e["event"] == "audio" for e in empty.events))
+
+            # Also exercise a non-contiguous input to the PCM writer.
+            samples = frames * SAMPLES_PER_FRAME
+            pcm = np.arange(samples * 4, dtype=np.float32).reshape(-1, 4)[:, ::2]
+            song.append(0, pcm)
+            song.timeline.committed = samples
+            with patch("acemusic.session.np.fromfile", side_effect=AssertionError("full recording read")):
+                branch = song.fork(root, 3, 2)
+            song.pcm.rename(song.directory / "old.f32")
+            cut = 50 * SAMPLES_PER_FRAME
+            self.assertEqual(branch.pcm.read_bytes(), pcm[:cut].astype("<f4").tobytes())
+            restored = Session.restore(root, branch.id)
+            np.testing.assert_array_equal(restored.timeline.pending, pcm[cut : cut + CONTEXT * SAMPLES_PER_FRAME])
+            self.assertFalse(branch.first_pcm)
+            audio = [e for e in branch.events if e["event"] == "audio"]
+            self.assertEqual([(e["start"], e["end"], e["retained"]) for e in audio], [(0, cut, True)])
+
+    def test_retake_rejects_truncated_source(self):
+        with TemporaryDirectory() as path:
+            root = Path(path)
+            song = Session(root, validate_options({"caption": "piano"}))
+            song.state = {"stage": "music"}
+            song.timeline.committed = 1
+            with self.assertRaisesRegex(ValueError, "PCM length"):
+                song.fork(root, 2, 0)
+            self.assertEqual(list(root.iterdir()), [song.directory])
+
+    def test_final_tail_is_published_under_the_retake_lock(self):
+        with TemporaryDirectory() as path:
+            root = Path(path)
+            song = Session(root, validate_options({"caption": "piano"}))
+            song.state = {"condition": {"caption": "piano"}, "music_tokens": [1, 2]}
+            song.timeline.latent = np.zeros((2, 128), np.float32)
+            song.timeline.pending = np.ones((2 * SAMPLES_PER_FRAME, 2), np.float32)
+            pipeline = Pipeline({}, root / "logs")
+            append = song.append
+
+            def can_snapshot():
+                if not song.lock.acquire(blocking=False):
+                    return False
+                song.lock.release()
+                return True
+
+            def append_tail(*args):
+                # The cursor has advanced, but the recording is still missing its tail.
+                self.assertFalse(pool.submit(can_snapshot).result(timeout=2))
+                append(*args)
+
+            with ThreadPoolExecutor(1) as pool, patch.object(song, "append", append_tail):
+                pipeline.render_ready(song, closed=True)
+            self.assertEqual(song.pcm.stat().st_size, song.timeline.committed * 8)
 
     def test_score_retake_keeps_token_cursor(self):
         with TemporaryDirectory() as path:

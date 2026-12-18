@@ -134,6 +134,55 @@ pub fn parse_nvidia_smi(output: &str) -> Vec<Gpu> {
         .collect()
 }
 
+/// Keep the planning card first for the CLI, service and desktop. Its index
+/// remains the physical nvidia-smi index, not the position in this list.
+fn order_nvidia(gpus: &mut Vec<Gpu>, visible: Option<&str>) {
+    let selected = match visible {
+        Some(mask) => {
+            // Both workers use CUDA logical device zero. Never skip a bad first
+            // selector and plan for a later (possibly invisible) card.
+            let first = mask.split(',').next().unwrap_or_default().trim();
+            // A physical-card query cannot resolve a MIG instance, or a UUID
+            // on legacy drivers. Leave those setups as they were.
+            if first.starts_with("MIG-")
+                || (first.starts_with("GPU-") && gpus.iter().any(|gpu| gpu.cuda_uuid.is_none()))
+            {
+                return;
+            }
+            let index = first.parse::<u32>().ok();
+            let mut matches = gpus.iter().enumerate().filter(|(_, gpu)| {
+                Some(gpu.index) == index
+                    || (first.starts_with("GPU-")
+                        && first.len() > 4
+                        && gpu
+                            .cuda_uuid
+                            .as_ref()
+                            .is_some_and(|id| id.starts_with(first)))
+            });
+            let Some((position, _)) = matches.next() else {
+                gpus.clear();
+                return;
+            };
+            if matches.next().is_some() {
+                gpus.clear();
+                return;
+            }
+            position
+        }
+        // The launcher can only pin a different card reliably by UUID.
+        // Keep the original ordering on ties and on older drivers.
+        None if gpus.iter().all(|gpu| gpu.cuda_uuid.is_some()) => gpus
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, gpu)| std::cmp::Reverse(gpu.total_bytes))
+            .map_or(0, |(position, _)| position),
+        None => return,
+    };
+    if selected != 0 {
+        gpus[..=selected].rotate_right(1);
+    }
+}
+
 fn run(program: &str, arguments: &[&str]) -> Option<String> {
     let mut command = Command::new(program);
     crate::runtime::quiet_console(&mut command);
@@ -505,10 +554,11 @@ pub fn detect() -> Hardware {
         // Older drivers may reject the UUID query. Keep their original plan
         // and let CUDA use its default device ordering in that case.
         let query = |fields: &str| run("nvidia-smi", &[fields, "--format=csv,noheader,nounits"]);
-        let nvidia = query("--query-gpu=index,name,memory.total,memory.free,driver_version,uuid")
-            .or_else(|| query("--query-gpu=index,name,memory.total,memory.free,driver_version"))
-            .map(|text| parse_nvidia_smi(&text))
-            .unwrap_or_default();
+        let mut nvidia =
+            query("--query-gpu=index,name,memory.total,memory.free,driver_version,uuid")
+                .or_else(|| query("--query-gpu=index,name,memory.total,memory.free,driver_version"))
+                .map(|text| parse_nvidia_smi(&text))
+                .unwrap_or_default();
         if nvidia.is_empty() {
             // No NVIDIA GPU answered. Windows lists its adapters in the registry and Linux
             // publishes a Radeon in the DRM tree, which is also where the benchmark reads
@@ -533,6 +583,10 @@ pub fn detect() -> Hardware {
                 Vec::new()
             }
         } else {
+            order_nvidia(
+                &mut nvidia,
+                std::env::var("CUDA_VISIBLE_DEVICES").ok().as_deref(),
+            );
             nvidia
         }
     };
@@ -595,6 +649,54 @@ mod tests {
         assert_eq!(gpus[0].driver.as_deref(), Some("591.86"));
         assert_eq!(gpus[1].index, 1);
         assert_eq!(gpus[1].family, Family::Ada);
+    }
+
+    #[test]
+    fn planning_card_uses_capacity_unless_cuda_selects_another() {
+        let cards = parse_nvidia_smi(
+            "0, RTX 3070 Laptop GPU, 8192, 5800, 610.47, GPU-abc01234-abcd-4321-abcd-000000000001\n\
+             1, RTX 5060 Ti, 16282, 4100, 610.47, GPU-abc15678-abcd-4321-abcd-000000000002",
+        );
+        let plan = |mask| {
+            let mut gpus = cards.clone();
+            order_nvidia(&mut gpus, mask);
+            Hardware {
+                os: "windows",
+                arch: "x86_64",
+                ram_bytes: None,
+                unified_memory: false,
+                gpus,
+                simulated: false,
+            }
+        };
+        for mask in [
+            None,
+            Some("1,0"),
+            Some("GPU-abc1"),
+            cards[1].cuda_uuid.as_deref(),
+        ] {
+            let hardware = plan(mask);
+            assert_eq!(hardware.gpu(), Some(&cards[1]));
+            assert_eq!(hardware.gpus[1], cards[0]);
+            assert!(!crate::plan::recommend(&hardware).unwrap().low_vram);
+        }
+        let smaller = plan(Some("0,1"));
+        assert_eq!(smaller.gpu(), Some(&cards[0]));
+        assert!(crate::plan::recommend(&smaller).unwrap().low_vram);
+        for mask in ["", "-1", "3,1", "GPU-abc", "GPU-not-found"] {
+            assert!(crate::plan::recommend(&plan(Some(mask))).is_none());
+        }
+        let mut legacy = cards.clone();
+        legacy[0].cuda_uuid = None;
+        order_nvidia(&mut legacy, None);
+        assert_eq!(legacy[0].index, 0);
+        order_nvidia(&mut legacy, Some("GPU-abc0"));
+        assert_eq!(legacy[0].index, 0);
+        assert_eq!(plan(Some("MIG-abc0")).gpus, cards);
+        let mut tied = cards;
+        tied[0].total_bytes = tied[1].total_bytes;
+        order_nvidia(&mut tied, None);
+        assert_eq!(tied[0].index, 0);
     }
 
     #[test]

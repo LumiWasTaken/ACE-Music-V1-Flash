@@ -79,6 +79,23 @@ def processed_range(audio, start, end, gain):
     return soft_clip(samples)[start - left : end - left]
 
 
+def write_pcm_range(audio, destination, start, end, gain=None):
+    """Stream a playback range to the service without oversampling the entire request."""
+    path = Path(destination)
+    output = path.open("wb")
+    try:
+        with output:
+            for offset in range(start, end, BLOCK):
+                stop = min(offset + BLOCK, end)
+                # Use the whole recording for filter context on both sides of every seam.
+                samples = audio[offset:stop] if gain is None else processed_range(audio, offset, stop, gain)
+                samples.astype("<f4", copy=False).tofile(output)
+    except Exception:
+        # The service only takes ownership of the temporary range after success.
+        path.unlink(missing_ok=True)
+        raise
+
+
 def write_wav(audio, destination):
     """Publish a complete 24-bit listening WAV atomically and return its applied gain."""
     gain = track_gain(audio)

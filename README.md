@@ -189,6 +189,7 @@ In Claude Code: `/plugin marketplace add ACE-Music/ACE-Music-V1-Flash`, then `/p
 | [How it works](docs/HOW_IT_WORKS.md) | the three models, the looped transformer, streaming |
 | [Results](docs/RESULTS.md) and [reproducing them](docs/REPRODUCE.md) | every quality and speed table, the YuE2 paper's rows, prompts, seeds and scorers |
 | [Benchmark your machine](docs/PROFILE.md) | `acemusic profile` and how to read it |
+| [Hygon DCU](docs/HYGON_DCU.md) | preparing a DTK environment by hand: PyTorch, Triton and vLLM, and the precisions the card runs |
 | [Development](docs/DEVELOPMENT.md) | building from source, the folders, tests and the internal interfaces |
 | [Acknowledgements and third-party code](docs/ACKNOWLEDGEMENTS.md) | the work this model builds on, and the licences of the code it includes |
 

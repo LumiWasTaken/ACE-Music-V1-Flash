@@ -1,5 +1,6 @@
 """Check ownership and recovery without loading model weights."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import subprocess
@@ -39,6 +40,29 @@ with protocol_output() as output:
         self.assertEqual(result.stdout.splitlines(), ['{"version":1}'])
         self.assertIn("native log", result.stderr)
         self.assertIn("worker log", result.stderr)
+
+    def test_playback_can_read_committed_audio_during_a_slow_export(self):
+        with tempfile.TemporaryDirectory() as directory:
+            executor = Executor(SimpleNamespace(out=Path(directory), fixed_window=False), lambda _: None)
+            song = executor.root / "song"
+            song.mkdir()
+            samples = np.arange(32, dtype="<f4").reshape(-1, 2)
+            samples.tofile(song / "audio.f32")
+            request = {
+                "id": "song",
+                "samples": len(samples),
+                "track": False,
+                "start": 2,
+                "end": 8,
+                "file": "range.f32",
+            }
+
+            # Keep the export lock occupied until the independent playback read completes.
+            # Release it before joining the worker even when the regression times out.
+            with ThreadPoolExecutor(max_workers=1) as playback:
+                with executor.media_lock:
+                    reply = playback.submit(executor.handle, "pcm", request).result(timeout=5)
+            self.assertEqual((song / reply["file"]).read_bytes(), samples[2:8].tobytes())
 
     def test_pcm_ranges_reuse_gain_only_for_the_same_recording(self):
         from acemusic import audio_output
@@ -88,6 +112,26 @@ with protocol_output() as output:
                 replacement.replace(recording)
                 read(0, len(audio))
                 self.assertEqual(measured, [96000, 48000, 96000])
+
+    def test_playback_blocks_match_a_single_range_with_filter_tails(self):
+        from acemusic import audio_output as output
+
+        audio = np.random.default_rng(7).standard_normal((40123, 2), dtype=np.float32)
+        with tempfile.TemporaryDirectory() as directory, patch.object(output, "BLOCK", 8192):
+            path = Path(directory) / "range.f32"
+            for start, end in [(0, len(audio)), (93, 25731), (37, 37)]:
+                for gain in (None, 0.75):
+                    expected = audio[start:end] if gain is None else output.processed_range(audio, start, end, gain)
+                    with patch.object(output, "soft_clip", wraps=output.soft_clip) as clip:
+                        output.write_pcm_range(audio, path, start, end, gain)
+                        for call in clip.call_args_list:
+                            self.assertLessEqual(len(call.args[0]), output.BLOCK + 2 * output.CONTEXT)
+                    self.assertEqual(path.read_bytes(), expected.astype("<f4").tobytes())
+
+            with patch.object(output, "soft_clip", side_effect=RuntimeError("decode error")):
+                with self.assertRaisesRegex(RuntimeError, "decode error"):
+                    output.write_pcm_range(audio, path, 0, len(audio), 1.0)
+            self.assertFalse(path.exists())
 
     def test_measurements_are_forwarded_without_changing_computation(self):
         with tempfile.TemporaryDirectory() as directory:

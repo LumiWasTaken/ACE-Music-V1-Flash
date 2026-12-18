@@ -166,7 +166,8 @@ class Session:
         with self.lock, self.pcm.open("ab") as stream:
             if stream.tell() != start * 8:
                 raise RuntimeError("PCM append would overwrite the committed prefix")
-            stream.write(np.asarray(values, dtype="<f4").tobytes())
+            # Write the buffer directly: retained PCM can span minutes of a mapped song.
+            stream.write(np.ascontiguousarray(values, dtype="<f4"))
         self.emit("audio", start=start, end=start + len(values), sample_rate=SAMPLE_RATE, retained=retained)
         if not retained and not self.first_pcm:
             self.first_pcm = True
@@ -189,10 +190,15 @@ class Session:
             if not 0 <= seconds <= self.timeline.committed / SAMPLE_RATE:
                 raise ValueError("cut is outside the committed audio")
             frame = int(seconds * FRAME_RATE) // 2 * 2
+            samples = self.timeline.committed
+            if self.pcm.stat().st_size != samples * 8:
+                raise ValueError("stored PCM length does not match the saved cursor")
+            # Timeline copies just its overlap. The rest of the discarded tail need not be read.
+            pcm = np.memmap(self.pcm, mode="r", dtype="<f4", shape=(samples, 2)) if samples else np.empty((0, 2), "<f4")
             branch = self.new_branch(root, self._retake_options(seed))
-            pcm = np.fromfile(self.pcm, dtype="<f4").reshape(-1, 2)
             branch.timeline = self.timeline.fork(frame, pcm)
             branch.append(0, pcm[: branch.timeline.committed], retained=True)
+            del pcm
             branch.state = deepcopy(self.state)
             raw = branch.state["music_tokens"][:frame]
             # Preserve actual token IDs, including any non-music separators in the prefix.

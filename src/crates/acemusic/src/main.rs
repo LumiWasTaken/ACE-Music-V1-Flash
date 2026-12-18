@@ -609,7 +609,7 @@ fn run() -> anyhow::Result<i32> {
                 }
             );
         }
-        for gpu in &hardware.gpus {
+        for (position, gpu) in hardware.gpus.iter().enumerate() {
             let free = gpu
                 .free_bytes
                 .map(|bytes| format!(", {:.1} GiB free", gib(bytes)))
@@ -624,7 +624,7 @@ fn run() -> anyhow::Result<i32> {
                 gpu.index,
                 gpu.name,
                 gib(gpu.total_bytes),
-                if hardware.simulated && gpu.index == 0 {
+                if hardware.simulated && hardware.primary() == Some(position) {
                     " (simulated)"
                 } else {
                     ""

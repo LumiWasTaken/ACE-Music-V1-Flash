@@ -91,6 +91,8 @@ A file is written as `NAME.part` and renamed once its size and, for the large fi
 
 On a computer with an NVIDIA GPU the service chooses its language-model precision, streamed or staged generation and the memory switches from the GPU's memory when it starts; on Apple silicon it chooses streamed or staged from the chip. `acemusic hardware` shows what was found and what is recommended, without starting anything (`--json` for the same as data); `GET /api/launch` on a running service adds what that launch applied. The first lines of the service log say the same.
 
+With multiple NVIDIA cards, the planned card is listed first, keeping its original GPU number. Automatic selection prefers the largest total memory when all cards have UUIDs; ties and older drivers keep the original order. To choose a card, set `CUDA_VISIBLE_DEVICES` before starting the app. The first index, GPU UUID or unique GPU UUID prefix determines the plan. An empty or invalid selector gives no NVIDIA recommendation. MIG instance selectors and UUIDs on drivers without UUID reporting retain the previous device order. The service does not replace your mask or rewrite saved manual choices; switch back to automatic configuration to use a fresh recommendation.
+
 | GPU memory | Language model | Generation | Switches | Known from |
 | --- | --- | --- | --- | --- |
 | 4 GB | INT4 | staged | low VRAM, vocabulary split, float16 decoder | estimate |

@@ -16,6 +16,7 @@
 | NVIDIA GPU、Linux | 言語モデルに vLLM、DiT とオーディオデコーダーに PyTorch | 両方のワーカーを GPU 上に常駐させます。vLLM のキャッシュ容量とメモリ割り当て率は GPU に合わせて設定されます（`--kv-cache-memory-bytes`、`--gpu-memory-utilization`）。 |
 | AMD GPU、Windows | 言語モデルにキャプチャしたグラフを使うランタイム、DiT とオーディオデコーダーに PyTorch | 4 ビット言語モデルは 2.5 GiB。RX 9060 XT と ROCm 版 PyTorch で測定した値です。C++ のビルドも GGUF への変換も不要です。 |
 | AMD GPU、Linux | 言語モデルに vLLM、DiT とオーディオデコーダーに PyTorch | 両方のワーカーが同じ GPU を共有します。サービスが GPU に合わせて vLLM の KV キャッシュ容量とメモリ割り当て率を設定します（16 GiB の GPU では 2 GiB と 0.5）。`--lm-backend nanovllm` は ROCm 版の wheel なしで動作します。 |
+| Hygon DCU、Linux | 言語モデルに vLLM の DTK ビルド、DiT とオーディオデコーダーに PyTorch | 64 GB のカードで重みは 9.9 GB。`--lm-backend nanovllm` は DTK 版の vLLM wheel なしで動作します。[手順と精度](HYGON_DCU.md)。 |
 | Moore Threads GPU、Linux | 言語モデルに MUSA 版の vLLM、DiT とオーディオデコーダーに PyTorch | 両方のワーカーが同じ GPU を共有し、公開されている DSpark ドラフトモデルを既定で使用します。MTT S5000 で言語モデルの重みは bfloat16 で 3.95 GiB、FP8 で 2.49 GiB、さらに 2.9 GB のドラフトモデル。C++ のビルドも GGUF への変換も不要です。[手順と精度](MUSA.md)。 |
 | メモリ 10 GB の NVIDIA GPU、Windows または Linux | 上と同じ構成で、`ACEMUSIC_LOW_VRAM=1` と INT8 言語モデルを使用 | RTX 3080 で 4.2 GiB + 4.2 GiB を同時に使用 |
 | メモリ 8 GB の GPU | 上と同じ構成で、`--staged` を使用 | ワーカーを 1 つずつ実行し、4.2 GiB を使用（RTX 3080 上でエミュレーション） |
@@ -62,7 +63,10 @@ cd ACE-Music-V1-Flash
 | NVIDIA GPU 搭載 Linux | `uv sync --extra pytorch --extra vllm` |
 | NVIDIA GPU 搭載 Windows | `uv sync --extra vllm`（Python 3.13） |
 | AMD GPU 搭載 Linux | 以下の 3 つのコマンド（Python 3.14） |
-| AMD GPU 搭載 Windows | 後述の [Windows での AMD GPU](#amd-gpu-on-windows) を参照（Python 3.14） || Moore Threads GPU 搭載 Linux | uv の extra はありません。pip で MUSA 環境を先に準備します。[Moore Threads GPU（MUSA）](MUSA.md) を参照してください || C++ バックエンド | `uv sync` を実行し、対応する [ビルド済み C++ プログラム](../acemusic/backend/README.md#run-the-c-backend) をインストールして、GGUF の重みを準備します。 |
+| AMD GPU 搭載 Windows | 後述の [Windows での AMD GPU](#amd-gpu-on-windows) を参照（Python 3.14） |
+| Hygon DCU 搭載 Linux | uv の extra はありません。pip で DTK 環境を先に準備します。[Hygon DCU](HYGON_DCU.md) を参照してください（Python 3.12、DTK 26.04 では 3.11） |
+| Moore Threads GPU 搭載 Linux | uv の extra はありません。pip で MUSA 環境を先に準備します。[Moore Threads GPU（MUSA）](MUSA.md) を参照してください |
+| C++ バックエンド | `uv sync` を実行し、対応する [ビルド済み C++ プログラム](../acemusic/backend/README.md#run-the-c-backend) をインストールして、GGUF の重みを準備します。 |
 
 pip でも同じ extras を指定できます。例：`pip install -e ".[mlx]"`。
 
