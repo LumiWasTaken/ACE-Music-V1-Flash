@@ -23,6 +23,10 @@ K_WEIGHT = np.array(
 _phase = np.arange(-135, 136) * (0.95 / 4)
 FIR = (np.sinc(_phase) * np.cos(np.clip(_phase, -32, 32) * np.pi / 64) ** 2 * (0.95 / 4)).astype(np.float32)
 CONTEXT = 70  # Combined lookahead of the two resamplers, in original samples.
+# PCM is normalized around +/-1. Leave even very loud material alone, but prevent
+# a decoder blow-up from determining the loudness of an otherwise healthy song.
+MAX_PCM = 32.0
+MAX_GAP = RATE // 10
 # Download formats: media type and the libsndfile settings. All keep 48 kHz stereo. FLAC is
 # lossless 24-bit; MP3 is 320 kbps constant bitrate, the highest the format has (libsndfile
 # maps compression level 0 to it).
@@ -33,6 +37,41 @@ FORMATS = {
 }
 
 
+def _listening_samples(audio, start, end):
+    """Bridge isolated corrupt samples without changing the recording or the other channel."""
+    samples = audio[start:end]
+    if np.all(np.abs(samples) <= MAX_PCM):
+        return samples
+
+    # Look past both ends of a request so a seek or block boundary never becomes
+    # an interpolation endpoint. Only the damaged path needs the extra context.
+    left = max(0, start - MAX_GAP - 1)
+    right = min(len(audio), end + MAX_GAP + 1)
+    context = audio[left:right]
+    result = samples.copy()
+    for channel in range(samples.shape[1]):
+        signal = context[:, channel]
+        # The inverted comparison also catches NaN and infinities.
+        invalid = ~(np.abs(signal) <= MAX_PCM)
+        edges = np.flatnonzero(np.diff(invalid, prepend=False, append=False))
+        for first, stop in edges.reshape(-1, 2):
+            begin = max(start, left + first)
+            finish = min(end, left + stop)
+            if begin >= finish:
+                continue
+            if stop - first > MAX_GAP or (first == 0 and stop == len(signal)):
+                raise ValueError(
+                    f"Corrupt decoder PCM at {(left + first) / RATE:.4f}–{(left + stop) / RATE:.4f} s "
+                    f"(channel {channel + 1})"
+                )
+            before = signal[first - 1] if first else 0.0
+            after = signal[stop] if stop < len(signal) else 0.0
+            result[begin - start : finish - start, channel] = np.interp(
+                np.arange(begin, finish), [left + first - 1, left + stop], [before, after]
+            )
+    return result
+
+
 def track_gain(audio):
     """Gate overlapping 400 ms K-weighted blocks and return one stereo gain."""
     if not len(audio):
@@ -40,9 +79,7 @@ def track_gain(audio):
     energies = []
     state = np.zeros((2, 2, 2))
     for start in range(0, len(audio), BLOCK):
-        samples = audio[start : start + BLOCK]
-        if not np.isfinite(samples).all():
-            raise ValueError("Non-finite decoder PCM")
+        samples = _listening_samples(audio, start, min(start + BLOCK, len(audio)))
         filtered, state = sosfilt(K_WEIGHT, samples, axis=0, zi=state)
         power = np.square(filtered).sum(axis=1)
         if len(audio) < 4 * HOP:
@@ -75,7 +112,7 @@ def soft_clip(audio):
 def processed_range(audio, start, end, gain):
     """Include both filter tails so separate output ranges share a continuous waveform."""
     left = max(0, start - CONTEXT)
-    samples = audio[left : min(len(audio), end + CONTEXT)] * np.float32(gain)
+    samples = _listening_samples(audio, left, min(len(audio), end + CONTEXT)) * np.float32(gain)
     return soft_clip(samples)[start - left : end - left]
 
 
@@ -88,7 +125,11 @@ def write_pcm_range(audio, destination, start, end, gain=None):
             for offset in range(start, end, BLOCK):
                 stop = min(offset + BLOCK, end)
                 # Use the whole recording for filter context on both sides of every seam.
-                samples = audio[offset:stop] if gain is None else processed_range(audio, offset, stop, gain)
+                samples = (
+                    _listening_samples(audio, offset, stop)
+                    if gain is None
+                    else processed_range(audio, offset, stop, gain)
+                )
                 samples.astype("<f4", copy=False).tofile(output)
     except Exception:
         # The service only takes ownership of the temporary range after success.

@@ -137,6 +137,8 @@ with urllib.request.urlopen(f"{ACE}/api/sessions/{song['id']}/flac") as audio:
 
 감지된 하드웨어, 해당 하드웨어의 권장 구성, 이번 실행에 적용된 설정을 반환합니다.
 
+모델 전환 실패 후 이전 선택을 복원하면 응답에 `model_restored: true`가 포함됩니다. 선택 필드 `log`는 서비스 로그 경로입니다. 어댑터 로드 오류는 `lora_error`에 별도로 표시됩니다.
+
 ```json
 {
   "hardware": {"os": "macos", "arch": "aarch64", "ram_bytes": 51539607552, "unified_memory": true,

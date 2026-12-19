@@ -233,3 +233,10 @@ MLX 和 PyTorch/vLLM 也支持通过 `--target`、`--drafter`、`--dit` 和 `--d
 一次启用一个标准线性 LoRA。强度默认 1，范围大于 0 且不超过 2。加载和卸载会重启服务，切换模型会卸载 LoRA。历史歌曲会保留 LoRA 标识和强度，续作时需恢复相同的权重和强度。
 
 命令行可用 `acemusic service start --lora /path/to/style.safetensors --lora-scale 0.75` 启动。命令行指定的配置需通过命令行重启修改。Flash 的 C++ 后端还需安装 Python 包 `gguf`。
+
+## Flash 预热失败时
+
+切换模型失败后，应用会恢复上次选择。可在提示或设置中查看服务日志路径。前台运行服务时，请查看终端输出。
+
+- **Linux、NVIDIA。** 如果 FlashInfer 编译采样模块时报 `nvcc fatal: Unknown option '--compress-mode=size'`，先从日志确认编译器路径，用该路径运行 `--version`。Flash 依次检查 `FLASHINFER_NVCC`、`CUDA_HOME`、`CUDA_PATH` 和 `PATH`。若无法自动判断，可在启动新服务前设置 `VLLM_USE_FLASHINFER_SAMPLER=0`，尝试原生采样。手动设置优先。
+- **Windows。** 报错提到 `libtorchcodec_core5.dll` 和 `av_channel_layout` 时，在启动程序的终端执行 `where.exe ffmpeg` 和 `where.exe avutil-57.dll`，记录返回路径及 `ffmpeg -version` 的输出。若有多个安装目录，另开终端，仅在该终端的 PATH 中保留一套兼容的 FFmpeg，再启动测试。保留原有 DLL 文件。

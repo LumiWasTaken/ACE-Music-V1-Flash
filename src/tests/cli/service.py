@@ -174,7 +174,9 @@ class NativeService(unittest.TestCase):
         starts = audio / "engine-starts.jsonl"
         self.wait(lambda: len(starts.read_text().splitlines()) >= 3, timeout=20)
         self.wait(lambda: self.call("/api/info")["readiness"] == "ready")
-        self.assertEqual(self.call("/api/launch").get("model", "flash"), "flash")
+        restored = self.call("/api/launch")
+        self.assertEqual(restored.get("model", "flash"), "flash")
+        self.assertTrue(restored["model_restored"])
         saved = json.loads((self.root / "config/acemusic/settings.json").read_text())
         self.assertNotIn("pending_model", saved)
         self.assertNotIn("--yue2", json.loads((audio / "engine-args.json").read_text()))
@@ -210,6 +212,7 @@ class NativeService(unittest.TestCase):
         self.wait(lambda: self.call("/api/sessions")["sessions"][0]["status"] == "complete")
         switch(broken)
         self.wait(lambda: self.call("/api/launch").get("lora_error") == "Incompatible test adapter", timeout=20)
+        self.assertNotIn("model_restored", self.call("/api/launch"))
         self.assertEqual(self.call("/api/info")["lora"]["name"], adapter.stem)
         adapter.unlink()
         switch(None)

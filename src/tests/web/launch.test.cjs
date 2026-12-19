@@ -462,3 +462,21 @@ test('speech and effects use the model fields and keep their drafts apart', () =
   assert.equal(form.elements.lyrics.disabled,false);
   assert.equal(page.$('random').hidden,false);
 });
+
+test('a restored model reports the failed switch and the available service log', () => {
+  const page = context();
+  const notices = [];
+  vm.runInContext(settings, page);
+  Object.assign(page, {
+    error: text => notices.push(text),
+    t: (key, values) => values ? values.path : key,
+    showGenerationModel() {},
+    showServiceLog() {},
+    renderRuntime() {},
+    lastInfo: null,
+  });
+  vm.runInContext('showLaunch({model_restored:true, log:"/tmp/service.log"})', page);
+  vm.runInContext('showLaunch({model_restored:true})', page);
+  vm.runInContext('showLaunch({})', page);
+  assert.deepEqual(notices, ['model.restored /tmp/service.log', 'model.restored']);
+});

@@ -183,8 +183,6 @@ pip list --format=freeze | grep -E "torch2[0-9]{3}"
 ```sh
 export ACEMUSIC_PYTHON="$PWD/.venv/bin/python"
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-export ACEMUSIC_ATTENTION_BACKEND=TRITON_ATTN       # vLLM route; needs the change in section 10
-export ACEMUSIC_PAUSE_LM_FOR_CONDITION=1            # vLLM route; see below
 export TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1
 export FA_SO_PATH="$(ls .venv/lib/python3.*/site-packages/flash_attn_2_cuda*.so | head -1)"
 ```
@@ -210,7 +208,7 @@ acemusic service start --models /path/to/models --out /path/to/songs \
 
 Use `--lm-backend nanovllm --bits 4` for the captured-graph route; on Linux the service pins `vllm`, so it has to be asked for explicitly. Add `--whole-song` when nobody is waiting on the first bar — it renders once at the end instead of streaming windows and is 8% cheaper, at the price of no audio until the song is finished ([section 9](#streaming-costs-8)).
 
-`ACEMUSIC_PAUSE_LM_FOR_CONDITION=1` pauses the language model for the few seconds the DiT spends encoding its condition. Without it the prompt encoder produces NaN intermittently under contention; the pause closes the overlap window for those seconds only and keeps streaming for the rest of the song. Three runs with it, zero retries.
+The vLLM benchmarks used a modified build that recognized `ACEMUSIC_ATTENTION_BACKEND=TRITON_ATTN` and `ACEMUSIC_PAUSE_LM_FOR_CONDITION=1`. The release ignores both variables. In the modified build, pausing the language model during DiT condition encoding avoided intermittent NaNs in the prompt encoder. All three runs finished without retries.
 
 ## 8. Precision
 
@@ -293,7 +291,7 @@ Profiling the decode step after the first two patches puts GEMM at 46.5% of GPU 
 - **`pip install` without `--no-deps` silently disables the card.** pip decides a `+dtk`/`+das` PyTorch does not satisfy `torch>=X` and installs a PyPI build with the `nvidia-*` runtime over it. Nothing raises and `torch.cuda.is_available()` becomes `False`. The package being installed is not the signal — DAS builds its own `torchvision` too — the local version segment is. Check `torch.__file__`, `torch.version.hip` and `torch.cuda.is_available()`; to recover, remove every `torch*`, `triton` and `nvidia-*` and reinstall the DTK wheels with `--no-deps`.
 - **A wheel built against the wrong PyTorch fails nowhere near the install.** `flash_attn-2.8.4+dtk2610.torch2141` installs cleanly, passes `pip check` and imports on a login node, then fails on a real device with `undefined symbol: _ZN3c104cuda19CUDAErrorLogCaptureC1Ev`. Audit with `pip list --format=freeze | grep -E "torch2[0-9]{3}"` after installing anything.
 - **`HSACOError: ... No such file or directory: '/tmp/tmpXXXX.amdgcn'`.** Not a `/tmp` problem — Triton fell back from `aillvm` to `llvm`. Build the shim in [section 3](#the-aillvm-shim).
-- **`TypeError: unified_attention() got an unexpected keyword argument 'shuffled_kv_cache'`.** The AITER attention backend against an `aiter` build that predates the argument. Run `TRITON_ATTN` instead.
+- **`TypeError: unified_attention() got an unexpected keyword argument 'shuffled_kv_cache'`.** The installed AITER version lacks an argument required by vLLM. Use `--lm-backend nanovllm` to bypass vLLM (sections 7 and 10).
 - **`ValueError: Failed to find a kernel that can implement the WNA16 linear layer`** while loading `lm-int8`. No WNA16 kernel on this stack takes `uint8b128` at group size 32; see [section 8](#8-precision). Use `lm/` or `lm-int4/`.
 - **`hipErrorNoBinaryForGpu` from `causal_conv1d`.** The published wheel targets a bare `gfx936` and the card is `gfx936:sramecc+:xnack-`. Uninstall the package on the vLLM route; build it from source on the captured-graph route.
 - **`TypeError: 'NoneType' object is not callable` in `lm_plugin.py`.** `is_musa` is present but `None` on this platform; guard with `callable()`.

@@ -88,7 +88,7 @@ acemusic score SONG_ID -o song.musicxml --json
 
 `run`, `resume`, `retake` and `export` save an existing score next to the audio.
 The default is ABC; `--score-output` infers `.abc`, `.mid`/`.midi` or `.xml`/`.musicxml`.
-`--score-format abc|midi|musicxml` overrides that inference. These options only affect export;
+`--score-format abc|midi|musicxml` overrides that inference. These options only affect export.
 On Flash, `run --abc`, `--score FILE` or a cover enables the score-generation path.
 Audio export never starts transcription. `acemusic score` keeps its existing behavior of
 transcribing when no score is saved, which requires SheetSage2.

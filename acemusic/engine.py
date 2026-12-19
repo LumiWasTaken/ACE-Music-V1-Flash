@@ -26,6 +26,7 @@ import numpy as np
 from .backend import add_model_arguments, worker_commands
 from .host.encoding import child_environment, utf8_streams
 from .host.logging_setup import configure, get_logger
+from .host.worker_startup import noninteractive_dll_errors
 from .options import SAMPLING_DEFAULTS, resolve_seed, validate_options
 from .pipeline import Pipeline
 from .process import NO_WINDOW
@@ -899,6 +900,8 @@ def protocol_output():
 
 
 def main():
+    # Model workers inherit this process's error mode on Windows.
+    noninteractive_dll_errors()
     parser = argparse.ArgumentParser(description=__doc__)
     add_model_arguments(parser)
     model = parser.add_mutually_exclusive_group()

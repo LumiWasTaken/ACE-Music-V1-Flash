@@ -1198,14 +1198,10 @@ $("export-form").onclick=()=>{
     error("");
   } catch(e) { error(e.message); }
 };
-$("import-inputs").onclick=()=>$("inputs-file").click();
-$("inputs-file").onchange=async(event)=>{
-  const file=event.target.files[0];
-  event.target.value="";
-  if(!file) return;
+async function importGenerationInputs(file) {
   try {
     if(file.size>65536) throw new Error(t("inputs.invalid"));
-    const options=readGenerationInputFile(await file.text(),lastInfo?.lora);
+    const options=readGenerationInputFile(await file.text().catch(()=>""),lastInfo?.lora);
     if(wholeSongModel()) throw new Error(t("inputs.direct_only"));
     reference=null;
     showReference();
@@ -1215,7 +1211,30 @@ $("inputs-file").onchange=async(event)=>{
     applyGenerationInputs(options);
     error(t("inputs.imported"));
   } catch(e) { error(e.message); }
+}
+$("import-inputs").onclick=()=>$("inputs-file").click();
+$("inputs-file").onchange=(event)=>{
+  const file=event.target.files[0];
+  event.target.value="";
+  if(file) importGenerationInputs(file);
 };
+// A file dropped on the page is imported as if chosen with the button, instead of
+// the browser opening it. A drop target that takes files of its own calls
+// preventDefault first and keeps the drop. A library song dragged by its cover
+// can carry the image as a file, so its drag is left alone.
+window.addEventListener("dragover",(e)=>{
+  const {types}=e.dataTransfer;
+  if(!types.includes("Files")||types.includes(SONG_TYPE)) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect="copy";
+});
+window.addEventListener("drop",(e)=>{
+  const {types}=e.dataTransfer;
+  if(e.defaultPrevented||!types.includes("Files")||types.includes(SONG_TYPE)) return;
+  e.preventDefault();
+  const file=e.dataTransfer.files[0];
+  if(file) importGenerationInputs(file);
+});
 
 function changeState(state) {
   currentState=state;
@@ -2742,6 +2761,10 @@ function showGenerationModel(found) {
 const showLaunch=(found)=>{
   launchPlan=found;
   if (found.lora_error) error(t("lora.failed")+" "+found.lora_error);
+  if (found.model_restored) {
+    const log = found.log ? " " + t("model.failed.log", {path: found.log}) : "";
+    error(t("model.restored") + log);
+  }
   showGenerationModel(found);
   serviceLog=found.log||null;
   showServiceLog();

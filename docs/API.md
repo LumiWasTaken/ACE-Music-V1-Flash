@@ -132,6 +132,8 @@ How loading went: one entry per model with `name`, `path`, `backend`, `status` (
 
 The hardware that was found, the configuration recommended for it and what this launch applied.
 
+After a failed model switch, the restored service includes `model_restored: true` in this response. The optional `log` field gives the service log path. An adapter failure reports `lora_error` separately.
+
 ```json
 {
   "hardware": {"os": "macos", "arch": "aarch64", "ram_bytes": 51539607552, "unified_memory": true,

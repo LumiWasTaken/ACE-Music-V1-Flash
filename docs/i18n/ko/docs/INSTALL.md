@@ -231,3 +231,10 @@ Apple silicon에서 MLX는 전체 `drafter/`를 사용합니다. NVIDIA의 기�
 표준 선형 LoRA를 한 번에 하나씩 사용합니다. 강도는 0 초과 2 이하이며 기본값은 1입니다. 불러오거나 해제하면 서비스가 다시 시작되고 모델을 바꾸면 해제됩니다. 곡에는 LoRA 이름과 강도가 남습니다. 이어서 생성하려면 같은 가중치와 강도를 복원하세요.
 
 명령줄에서는 `acemusic service start --lora /path/to/style.safetensors --lora-scale 0.75` 로 시작합니다. 이 설정을 바꾸려면 명령줄에서 다시 시작하세요. Flash C++ 백엔드에는 Python 패키지 `gguf` 도 필요합니다.
+
+## Flash 예열 실패 시
+
+모델 전환에 실패하면 이전 선택을 복원합니다. 알림 또는 설정에서 서비스 로그 경로를 확인하세요. 서비스를 포그라운드에서 실행했다면 터미널 출력을 확인하세요.
+
+- **Linux, NVIDIA.** FlashInfer 샘플링 모듈을 빌드할 때 `nvcc fatal: Unknown option '--compress-mode=size'`가 표시되면 로그에 나온 컴파일러 경로로 `--version`을 실행하세요. Flash는 `FLASHINFER_NVCC`, `CUDA_HOME`, `CUDA_PATH`, `PATH` 순으로 확인합니다. 자동으로 판단할 수 없으면 새 서비스를 시작하기 전에 `VLLM_USE_FLASHINFER_SAMPLER=0`을 설정해 기본 샘플링을 사용해 보세요. 직접 지정한 설정이 우선합니다.
+- **Windows.** 오류에 `libtorchcodec_core5.dll`과 `av_channel_layout`이 표시되면 실행에 사용한 터미널에서 `where.exe ffmpeg`와 `where.exe avutil-57.dll`을 실행하고 경로와 `ffmpeg -version` 결과를 기록하세요. 여러 버전이 보이면 새 터미널의 PATH에 호환되는 FFmpeg 하나만 남기고 다시 시도하세요. 기존 DLL 파일은 그대로 두세요.

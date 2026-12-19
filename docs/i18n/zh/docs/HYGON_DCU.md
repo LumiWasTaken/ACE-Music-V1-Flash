@@ -186,8 +186,6 @@ pip list --format=freeze | grep -E "torch2[0-9]{3}"
 ```sh
 export ACEMUSIC_PYTHON="$PWD/.venv/bin/python"
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-export ACEMUSIC_ATTENTION_BACKEND=TRITON_ATTN       # vLLM 路线，需要第 10 节说的那处改动
-export ACEMUSIC_PAUSE_LM_FOR_CONDITION=1            # vLLM 路线，见下
 export TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1
 export FA_SO_PATH="$(ls .venv/lib/python3.*/site-packages/flash_attn_2_cuda*.so | head -1)"
 ```
@@ -204,7 +202,7 @@ export ACEMUSIC_NANOVLLM_CHUNK=2048
 ```sh
 python -m acemusic.generate --models /path/to/models \
   --backend pytorch --lm-backend vllm --bits 16 \
-  --caption "温暖的钢琴三重奏，慢板，雨后清晨的感觉" \
+  --caption "Warm piano trio, slow, the feeling of a morning after rain" \
   --duration 240 --seed 100 --out /path/to/songs
 
 acemusic service start --models /path/to/models --out /path/to/songs \
@@ -213,7 +211,7 @@ acemusic service start --models /path/to/models --out /path/to/songs \
 
 图捕获路线换成 `--lm-backend nanovllm --bits 4`；Linux 上服务默认钉 `vllm`，所以这条必须显式要。没人在等第一个小节时加 `--whole-song`——它在最后一次性渲染而不是流式出窗口，便宜 8%，代价是整首做完之前没有任何声音（[第 9 节](#流式要付-8)）。
 
-`ACEMUSIC_PAUSE_LM_FOR_CONDITION=1` 让语言模型在 DiT 做条件编码的那几秒暂停。不加的话，争用之下 prompt 编码器会间歇产出 NaN；这个暂停只关掉那几秒的重叠窗口，其余部分照常流式。带着它跑了三遍，零次重试。
+vLLM 跑分使用了改过的代码，支持 `ACEMUSIC_ATTENTION_BACKEND=TRITON_ATTN` 和 `ACEMUSIC_PAUSE_LM_FOR_CONDITION=1`。当前发行版不读取这两个变量。测试时，在 DiT 编码条件的几秒内暂停语言模型，避免了提示词编码器偶发的 NaN，三次运行都没有重试。
 
 ## 8. 精度
 
@@ -296,7 +294,7 @@ acemusic service start --models /path/to/models --out /path/to/songs \
 - **不加 `--no-deps` 装包会静默地让卡失效。** pip 认定 `+dtk` / `+das` 的 PyTorch 不满足 `torch>=X`，就从 PyPI 装一份连 `nvidia-*` 运行时的构建盖上去。不报错，`torch.cuda.is_available()` 变成 `False`。**被装的包名不是信号**——DAS 自己也出 `torchvision`——local version 段才是。查 `torch.__file__`、`torch.version.hip` 和 `torch.cuda.is_available()`；要恢复，卸掉所有 `torch*`、`triton`、`nvidia-*`，再用 `--no-deps` 重装 DTK 轮子。
 - **对错 PyTorch 编的轮子，炸的地方离安装处很远。** `flash_attn-2.8.4+dtk2610.torch2141` 装得干净、`pip check` 通过、在登录节点上 import 正常，到真卡上才报 `undefined symbol: _ZN3c104cuda19CUDAErrorLogCaptureC1Ev`。每次装完都审一遍：`pip list --format=freeze | grep -E "torch2[0-9]{3}"`。
 - **`HSACOError: ... No such file or directory: '/tmp/tmpXXXX.amdgcn'`。** 不是 `/tmp` 的问题，是 Triton 从 `aillvm` 回落到了 `llvm`。做[第 3 节](#aillvm-垫片)的垫片。
-- **`TypeError: unified_attention() got an unexpected keyword argument 'shuffled_kv_cache'`。** AITER 注意力后端配上了早于该参数的 `aiter` 构建。改跑 `TRITON_ATTN`。
+- **`TypeError: unified_attention() got an unexpected keyword argument 'shuffled_kv_cache'`。** 当前安装的 AITER 缺少 vLLM 需要的参数。可用 `--lm-backend nanovllm` 绕过 vLLM，详见第 7、10 节。
 - **装载 `lm-int8` 时报 `ValueError: Failed to find a kernel that can implement the WNA16 linear layer`。** 这套栈上没有 WNA16 内核收 `uint8b128` 加分组大小 32，见[第 8 节](#8-精度)。改用 `lm/` 或 `lm-int4/`。
 - **`causal_conv1d` 报 `hipErrorNoBinaryForGpu`。** 发布的轮子针对裸 `gfx936`，而卡是 `gfx936:sramecc+:xnack-`。vLLM 路线卸包，图捕获路线从源码编。
 - **`lm_plugin.py` 里 `TypeError: 'NoneType' object is not callable`。** 这个平台上 `is_musa` 存在但是 `None`，调用前加 `callable()`。

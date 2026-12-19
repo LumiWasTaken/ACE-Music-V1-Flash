@@ -13,6 +13,7 @@ from time import perf_counter, sleep
 from uuid import uuid4
 
 from ...host.windows_cache import configure_vllm_cache
+from ...host.worker_startup import configure_flashinfer_sampler
 
 
 def _prefer_wheel_rocm():
@@ -228,6 +229,7 @@ class AceMusicFlashLoopLM(LMStages):
     ):
         if not enforce_eager:
             configure_vllm_cache()
+        configure_flashinfer_sampler()
         enable_plugin()
         os.environ.setdefault("VLLM_USE_V2_MODEL_RUNNER", "1")
         if os.environ["VLLM_USE_V2_MODEL_RUNNER"] == "0":

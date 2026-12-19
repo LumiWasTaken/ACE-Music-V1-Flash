@@ -155,17 +155,24 @@ fn write_export(
     Ok(())
 }
 
+fn export_agent() -> ureq::Agent {
+    // The local service queues and encodes the entire song before sending
+    // headers. Keep that wait separate from connecting and copying the file.
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_recv_response(Some(Duration::from_secs(30 * 60)))
+        .timeout_recv_body(Some(Duration::from_secs(300)))
+        .proxy(None)
+        .build()
+        .into()
+}
+
 fn receive(
     url: &url::Url,
     temporary: &mut tempfile::NamedTempFile,
     labels: &HashMap<String, String>,
 ) -> Result<()> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(300)))
-        .proxy(None)
-        .build()
-        .into();
-    let mut response = agent.get(url.as_str()).call()?;
+    let mut response = export_agent().get(url.as_str()).call()?;
     let length = response
         .headers()
         .get("content-length")
@@ -182,6 +189,17 @@ fn receive(
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn encoding_can_take_longer_than_the_download_budget() {
+        let timeouts = export_agent().config().timeouts();
+        assert!(timeouts.global.is_none());
+        assert!(timeouts.per_call.is_none());
+        assert!(timeouts.connect.unwrap() < Duration::from_secs(30));
+        // A reported 390-second song took 347 seconds to encode before headers.
+        assert!(timeouts.recv_response.unwrap() > Duration::from_secs(347));
+        assert_eq!(timeouts.recv_body, Some(Duration::from_secs(300)));
+    }
 
     #[test]
     fn audio_navigation_does_no_work_until_confirmation() {
@@ -230,6 +248,9 @@ mod tests {
                 let mut request = [0; 2048];
                 let size = stream.read(&mut request).unwrap();
                 assert!(request[..size].starts_with(format!("GET {} ", source.path()).as_bytes()));
+                // Simulate encoding after the Save As dialog, before any response.
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(!destination.exists());
                 stream
                     .write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc",

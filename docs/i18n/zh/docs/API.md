@@ -138,6 +138,8 @@ with urllib.request.urlopen(f"{ACE}/api/sessions/{song['id']}/flac") as audio:
 
 查看检测到的硬件、为其推荐的配置，以及本次启动实际应用的配置。
 
+切换模型失败并恢复上次选择后，响应会包含 `model_restored: true`。可选字段 `log` 给出服务日志路径。适配器加载失败时单独返回 `lora_error`。
+
 ```json
 {
   "hardware": {"os": "macos", "arch": "aarch64", "ram_bytes": 51539607552, "unified_memory": true,

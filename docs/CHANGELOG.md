@@ -6,6 +6,16 @@ Notable changes to ACE Music V1 Flash. Versions follow [Semantic Versioning](htt
 
 <a id="unreleased"></a>
 
+## 0.3.2
+
+- Playback and WAV, FLAC and MP3 exports interpolate corrupt stretches of up to 100 ms per channel. Longer gaps report their location. The original recording stays intact.
+- Desktop exports now allow up to 30 minutes for the service to prepare the file before the transfer begins.
+- Editing a piano roll note preserves the pitch of later notes affected by its accidental. Drop an exported inputs JSON file on the page to reuse the settings.
+- On Linux, Flash uses native vLLM sampling when the detected CUDA compiler lacks `--compress-mode`. Windows asks the system to return DLL load errors to the worker without a blocking dialog.
+- When a model switch fails and the previous selection is restored, the page shows a notice and the service log path when available.
+- On ROCm, Flash falls back to the native Qwen3.5 adapter when vLLM lacks the AMD implementation. This lets Flash start on builds such as vLLM 0.33 for Hygon DCUs.
+- The new [Hygon DCU guide](HYGON_DCU.md) covers manual setup and song generation on Linux with DTK 26.10 or 26.04.
+
 ## 0.3.1
 
 - Playback processes finished audio in four-second blocks to keep temporary memory use down. On NVIDIA GPUs, low-VRAM mode reuses decoder buffers within each request and releases unused blocks when the request ends.

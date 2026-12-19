@@ -186,8 +186,6 @@ pip list --format=freeze | grep -E "torch2[0-9]{3}"
 ```sh
 export ACEMUSIC_PYTHON="$PWD/.venv/bin/python"
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-export ACEMUSIC_ATTENTION_BACKEND=TRITON_ATTN       # vLLM 経路、第 10 節の変更が必要
-export ACEMUSIC_PAUSE_LM_FOR_CONDITION=1            # vLLM 経路、後述
 export TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1
 export FA_SO_PATH="$(ls .venv/lib/python3.*/site-packages/flash_attn_2_cuda*.so | head -1)"
 ```
@@ -213,7 +211,7 @@ acemusic service start --models /path/to/models --out /path/to/songs \
 
 キャプチャグラフ経路では `--lm-backend nanovllm --bits 4` にします。Linux ではサービスが `vllm` を固定するため、こちらは明示的に指定する必要があります。最初の一音を待っている人がいないときは `--whole-song` を付けてください。ストリーミングで窓を出す代わりに最後に一度だけレンダリングし、8% 安く済みます。代償は曲が仕上がるまで音が一切出ないことです（[第 9 節](#ストリーミングのコストは-8)）。
 
-`ACEMUSIC_PAUSE_LM_FOR_CONDITION=1` は、DiT が条件をエンコードしている数秒だけ言語モデルを停止します。これが無いと競合下でプロンプトエンコーダーが断続的に NaN を出します。この停止はその数秒だけ重なりを閉じ、残りはストリーミングのままです。これを付けて 3 回実行し、リトライはゼロでした。
+vLLM の測定には、`ACEMUSIC_ATTENTION_BACKEND=TRITON_ATTN` と `ACEMUSIC_PAUSE_LM_FOR_CONDITION=1` に対応した修正版を使いました。配布版ではどちらの変数も無効です。修正版では DiT が条件をエンコードする間だけ言語モデルを一時停止し、プロンプトエンコーダーで時折発生する NaN を回避しました。3 回とも再試行なしで完了しました。
 
 ## 8. 精度
 
@@ -296,7 +294,7 @@ acemusic service start --models /path/to/models --out /path/to/songs \
 - **`--no-deps` を付けない `pip install` は静かにカードを無効化します。** pip は `+dtk` / `+das` の PyTorch が `torch>=X` を満たさないと判断し、`nvidia-*` ランタイムつきの PyPI ビルドを上書きします。例外は出ず、`torch.cuda.is_available()` が `False` になります。**入っているパッケージ名は手がかりになりません。** DAS は自前の `torchvision` も出しています。手がかりはローカルバージョン部分です。`torch.__file__`、`torch.version.hip`、`torch.cuda.is_available()` を確認し、復旧するには `torch*`、`triton`、`nvidia-*` をすべて外して DTK ホイールを `--no-deps` で入れ直してください。
 - **誤った PyTorch 向けにビルドされたホイールは、インストールとは遠く離れた場所で失敗します。** `flash_attn-2.8.4+dtk2610.torch2141` はきれいに入り、`pip check` を通り、ログインノードで import でき、実機で初めて `undefined symbol: _ZN3c104cuda19CUDAErrorLogCaptureC1Ev` で落ちます。何かを入れたら毎回 `pip list --format=freeze | grep -E "torch2[0-9]{3}"` で点検してください。
 - **`HSACOError: ... No such file or directory: '/tmp/tmpXXXX.amdgcn'`。** `/tmp` の問題ではありません。Triton が `aillvm` から `llvm` にフォールバックしています。[第 3 節](#aillvm-シム)のシムを作ってください。
-- **`TypeError: unified_attention() got an unexpected keyword argument 'shuffled_kv_cache'`。** AITER アテンションバックエンドと、その引数より前の `aiter` ビルドの組み合わせです。`TRITON_ATTN` を使ってください。
+- **`TypeError: unified_attention() got an unexpected keyword argument 'shuffled_kv_cache'`。** インストール済みの AITER が vLLM の要求する引数に対応していません。`--lm-backend nanovllm` で vLLM を使わずに実行できます（第 7、10 節）。
 - **`lm-int8` のロード中に `ValueError: Failed to find a kernel that can implement the WNA16 linear layer`。** このスタックには `uint8b128` かつグループサイズ 32 を扱える WNA16 カーネルがありません。[第 8 節](#8-精度)を参照。`lm/` か `lm-int4/` を使ってください。
 - **`causal_conv1d` からの `hipErrorNoBinaryForGpu`。** 公開ホイールは素の `gfx936` 向けで、カードは `gfx936:sramecc+:xnack-` です。vLLM 経路ではパッケージを外し、キャプチャグラフ経路ではソースからビルドしてください。
 - **`lm_plugin.py` での `TypeError: 'NoneType' object is not callable`。** このプラットフォームでは `is_musa` が存在して `None` です。`callable()` で守ってください。

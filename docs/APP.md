@@ -130,7 +130,7 @@ Saved prompts can be renamed, edited and deleted under **Mine**. The command sha
 
 </details>
 
-To try another arrangement, choose **Reuse inputs** and change the description. **Export inputs JSON** saves the inputs to a file. Use **Import inputs JSON** to restore them later.
+To try another arrangement, choose **Reuse inputs** and change the description. **Export inputs JSON** saves the inputs to a file. To restore them later, use **Import inputs JSON** or drop the file on the page.
 
 The player at the bottom plays the current song: play and pause, previous and next song, back 10 seconds, from the start, and like or dislike. While a song is being generated, the page shows how many seconds are ready to play.
 

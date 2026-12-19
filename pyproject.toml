@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "acemusic"
-version = "0.3.1"
+version = "0.3.2"
 description = "ACE Music V1 Flash: text to full songs with a language model, a DiT and an audio decoder"
 requires-python = ">=3.12"
 # The Python model executor and audio tools. Lower bounds are the versions the

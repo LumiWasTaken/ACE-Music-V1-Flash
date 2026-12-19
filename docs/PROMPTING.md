@@ -57,7 +57,7 @@ Tips:
 
 - Describe the sound rather than naming a reference artist. The training captions describe what is heard, so concrete words about the sound are what the model has learned to follow.
 - Avoid contradictions such as "slow, high-energy dance track". The plan settles them one way, and not always the way you meant.
-- The description can be in any language, but the examples and the training captions are mostly English. English descriptions with lyrics in the song's language is the safest combination.
+- The description can be in any language, but the examples and the training captions are mostly English. English descriptions with lyrics in the song's language are the safest combination.
 
 ## Lyrics
 

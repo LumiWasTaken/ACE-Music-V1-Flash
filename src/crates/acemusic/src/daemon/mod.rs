@@ -671,12 +671,19 @@ fn write_settings(values: &Value) -> Result<()> {
     Ok(acemusic::settings::merge(values)?)
 }
 
+// Carry the reason across the restart that restores the previous model.
+// A normal restart must not display a stale failure.
+enum SwitchFailure {
+    Model,
+    Lora(String),
+}
+
 pub fn serve(options: &ArgMatches) -> Result<i32> {
     let mut options = options.clone();
-    let mut lora_error = None;
+    let mut switch_failure = None;
     loop {
         let mut pending = None;
-        let code = match serve_once(&options, &mut pending, &mut lora_error) {
+        let code = match serve_once(&options, &mut pending, &mut switch_failure) {
             Ok(code) => code,
             Err(error) => {
                 let Some(change) = pending else {
@@ -686,6 +693,7 @@ pub fn serve(options: &ArgMatches) -> Result<i32> {
                     return Err(error);
                 }
                 eprintln!("Model switch failed, restoring previous selection: {error:#}");
+                switch_failure = Some(SwitchFailure::Model);
                 75
             }
         };
@@ -700,7 +708,7 @@ pub fn serve(options: &ArgMatches) -> Result<i32> {
 fn serve_once(
     options: &ArgMatches,
     pending: &mut Option<acemusic::settings::ModelSwitch>,
-    lora_error: &mut Option<String>,
+    switch_failure: &mut Option<SwitchFailure>,
 ) -> Result<i32> {
     // Bind before starting any model process: a duplicate listener must allocate no GPU memory.
     use acemusic::address;
@@ -1076,8 +1084,10 @@ fn serve_once(
     chosen.report["loop_depth"] = json!(loop_depth);
     chosen.report["loop_depth_source"] = json!(depth_source);
     chosen.report["saved"] = saved["launch"].clone();
-    if let Some(error) = lora_error.take() {
-        chosen.report["lora_error"] = json!(error);
+    match switch_failure.take() {
+        Some(SwitchFailure::Model) => chosen.report["model_restored"] = json!(true),
+        Some(SwitchFailure::Lora(error)) => chosen.report["lora_error"] = json!(error),
+        None => {}
     }
     if let Some(log) = std::env::var_os("ACEMUSIC_SERVICE_LOG") {
         chosen.report["log"] = json!(PathBuf::from(log));
@@ -1201,7 +1211,7 @@ fn serve_once(
                             eprintln!("Model warmup failed, restoring the previous selection.");
                             scheduler_app.restart.store(true, Ordering::Release);
                             scheduler_app.closing.store(true, Ordering::Release);
-                            break;
+                            return true;
                         }
                         Err(error) => eprintln!("Saving model selection: {error}"),
                         _ => {}
@@ -1214,15 +1224,18 @@ fn serve_once(
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        false
     });
     eprintln!("acemusic Rust service at {}", address::url(port));
     let result = api::serve(listener, app.clone());
     app.closing.store(true, Ordering::Release);
-    let _ = scheduler.join();
-    if app.restart.load(Ordering::Acquire) {
-        *lora_error = app.info.lock().unwrap()["lora_error"]
-            .as_str()
-            .map(str::to_owned);
+    if matches!(scheduler.join(), Ok(true)) {
+        *switch_failure = Some(
+            app.info.lock().unwrap()["lora_error"]
+                .as_str()
+                .map(|error| SwitchFailure::Lora(error.to_owned()))
+                .unwrap_or(SwitchFailure::Model),
+        );
     }
     app.engine().shutdown();
     if let Some(handle) = app.profile_thread.lock().unwrap().take() {

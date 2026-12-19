@@ -18,6 +18,20 @@ function units(value) {
   return (numerator / divisor === 1 ? "" : numerator / divisor) + "/" + denominator / divisor;
 }
 
+// ABCJS plays grace notes before the main note and omits sustained chord
+// members from midiPitches. Keep one slot per letter in the ABC source.
+function writtenPitches(element) {
+  const grace = (element.midiGraceNotePitches || []).map(note => note.pitch);
+  const played = (element.midiPitches || []).map(note => note.pitch);
+  const written = element.pitches || [];
+  if (played.length === written.length) return grace.concat(played);
+  const attacks = written.filter(note => !note.endTie);
+  // An ambiguous tie should never put an accidental on the wrong letter.
+  if (attacks.length !== played.length) return grace;
+  let next = 0;
+  return grace.concat(written.map(note => note.endTie ? undefined : played[next++]));
+}
+
 export function inspectABC(source, closed) {
   if (!globalThis.ABCJS) throw new Error("The staff notation component is not installed");
   if (!/^K:/m.test(source)) return null;
@@ -32,7 +46,8 @@ export function inspectABC(source, closed) {
       const voice = voices.get(key) || {time:0,bars:[],notes:[]};
       for (const element of elements) {
         if (element.el_type === "note") {
-          voice.notes.push({at: voice.time, char: element.startChar, end:element.endChar});
+          const pitches = writtenPitches(element);
+          voice.notes.push({at: voice.time, char: element.startChar, end:element.endChar, pitches});
           voice.time += element.duration || 0;
         }
         if (element.el_type === "bar" && voice.time > (voice.bars.at(-1)?.time || 0) && element.endChar > 0) {
@@ -54,6 +69,33 @@ export function inspectABC(source, closed) {
   const limit = Math.max(0, ...notes.map((note) => note.time + note.length), (whole || 0) * scale);
   const unit = source.match(/^L:\s*(\d+)\/(\d+)/m);
   return {source,tracks,bars,notes,limit,scale,unit:unit ? Number(unit[1]) / Number(unit[2]) : 1/8};
+}
+
+// Notes and rests of every voice in the order the source writes them.
+const writtenNotes = (model) => model.tracks.flatMap((voice) => voice.notes)
+  .filter((note) => note.char >= 0).sort((a,b) => a.char - b.char);
+
+// An accidental holds until the bar line, so an edit can change how later notes in its bar
+// sound. Give the first of them the accidental it had; it holds for the ones after it.
+function keepPitches(source, pitches) {
+  const model = inspectABC(source, true);
+  const notes = model ? writtenNotes(model) : [];
+  if (notes.length !== pitches.length) return model;
+  for (const [i, note] of notes.entries()) {
+    const k = note.pitches.findIndex((pitch,n) =>
+      pitch !== undefined && pitches[i]?.[n] !== undefined && pitch !== pitches[i][n]);
+    if (k < 0) continue;
+    // Count grace notes, but skip chord names and decorations.
+    const letters = [...source.slice(note.char,note.end).matchAll(/"[^"\n]*"|![^!\n]*!|([_^=]*)([A-Ga-g])/g)]
+      .filter((match) => match[2]);
+    if (!letters[k] || letters[k][1]) continue;
+    const natural = {C:0,D:2,E:4,F:5,G:7,A:9,B:11}[letters[k][2].toUpperCase()];
+    const accidental = ["__","_","=","^","^^"][((pitches[i][k] - natural + 2) % 12 + 12) % 12];
+    if (!accidental) continue;
+    const at = note.char + letters[k].index;
+    return keepPitches(source.slice(0,at) + accidental + source.slice(at), pitches);
+  }
+  return model;
 }
 
 export class Score {
@@ -214,14 +256,23 @@ export class Score {
       if (!this.model) return;
       const {time,pitch}=this.coordinates(e);
       const nearby=this.model.notes.find((note)=>note.time>=time);
-      if(nearby && nearby.startChar>=0) this.apply(nearby.startChar,nearby.startChar,abcPitch(pitch)+" ");
+      if(nearby && nearby.startChar>=0) {
+        const {pitches,at}=this.keptPitches(nearby);
+        pitches.splice(at,0,[pitch]);
+        this.apply(nearby.startChar,nearby.startChar,abcPitch(pitch)+" ",pitches);
+      }
     });
     this.canvas.addEventListener("keydown",(e)=>{
       if(e.key==="Delete" && this.selected) { e.preventDefault(); this.edit(this.selected,"delete",0); }
     });
   }
-  apply(start,end,value) {
-    this.update(this.source.slice(0,start)+value+this.source.slice(end),true,true);
+  // The pitches every written note should keep, and where in that list a note is.
+  keptPitches(note) {
+    const notes=writtenNotes(this.model);
+    return {pitches:notes.map((other)=>other.pitches),at:notes.findIndex((other)=>other.char===note.startChar)};
+  }
+  apply(start,end,value,pitches) {
+    this.updateModel(keepPitches(this.source.slice(0,start)+value+this.source.slice(end),pitches),true,true);
   }
   edit(note, mode, value) {
     const raw=this.source.slice(note.startChar,note.endChar), match=raw.match(noteToken);
@@ -229,18 +280,29 @@ export class Score {
       this.onError("Change this chord, tuplet or ornament in the ABC source");
       return;
     }
-    if(mode==="pitch") this.apply(note.startChar,note.endChar,abcPitch(value)+match[4]+" ");
-    if(mode==="delete") this.apply(note.startChar,note.endChar,"z"+match[4]+" ");
+    const {pitches,at}=this.keptPitches(note);
+    if(mode==="pitch") {
+      pitches[at]=[value];
+      this.apply(note.startChar,note.endChar,abcPitch(value)+match[4]+" ",pitches);
+    }
+    if(mode==="delete") {
+      pitches[at]=[];
+      this.apply(note.startChar,note.endChar,"z"+match[4]+" ",pitches);
+    }
     if(mode==="duration") {
       const steps=Math.max(.25,Math.round((note.length+value)/this.model.scale/this.model.unit*4)/4);
-      this.apply(note.startChar,note.endChar,match[1]+match[2]+match[3]+units(steps)+" ");
+      this.apply(note.startChar,note.endChar,match[1]+match[2]+match[3]+units(steps)+" ",pitches);
     }
     if(mode==="move") {
-      const target=this.model.notes.find((candidate)=>candidate.track===note.track && candidate.time>=note.time+value);
-      if(!target || target===note || target.startChar<0) return;
+      // Grace notes have no source position to move to.
+      const target=this.model.notes.find((candidate)=>candidate.track===note.track && candidate.startChar>=0 &&
+        candidate.time>=note.time+value);
+      if(!target || target===note) return;
       const removed=this.source.slice(0,note.startChar)+this.source.slice(note.endChar);
       const index=target.startChar-(target.startChar>note.startChar ? raw.length : 0);
-      this.update(removed.slice(0,index)+raw+removed.slice(index),true,true);
+      const to=this.keptPitches(target).at;
+      pitches.splice(to>at?to-1:to,0,...pitches.splice(at,1));
+      this.updateModel(keepPitches(removed.slice(0,index)+raw+removed.slice(index),pitches),true,true);
     }
   }
   retakePrefix() {

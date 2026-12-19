@@ -137,6 +137,8 @@ with urllib.request.urlopen(f"{ACE}/api/sessions/{song['id']}/flac") as audio:
 
 検出したハードウェア、そのハードウェアの推奨設定、今回の起動で適用した設定を返します。
 
+モデルの切り替えに失敗して元の選択に戻った場合、応答に `model_restored: true` が含まれます。任意の `log` フィールドはサービスログのパスです。アダプターの読み込みエラーは `lora_error` に表示されます。
+
 ```json
 {
   "hardware": {"os": "macos", "arch": "aarch64", "ram_bytes": 51539607552, "unified_memory": true,

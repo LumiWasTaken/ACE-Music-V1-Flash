@@ -458,6 +458,69 @@ test('plan inputs and LoRA round-trip by identity, without accepting a local pat
   }
 });
 
+test('a file dropped on the page is imported like one chosen with the button', async () => {
+  const elements = new Map();
+  const listeners = {};
+  const applied = [];
+  const notices = [];
+  const ctx = vm.createContext({
+    $(id) {
+      if (!elements.has(id)) elements.set(id, { reset() {} });
+      return elements.get(id);
+    },
+    window: { addEventListener(type, fn) { listeners[type] = fn; } },
+    SONG_TYPE: 'application/x-ace-song', t: key => key, error: message => notices.push(message),
+    wholeSongModel: () => false, showReference() {}, fillSampling() {},
+    applyGenerationInputs: options => applied.push(options.caption),
+    reference: { id: 'song' }, samplingDefaults: null, lastInfo: null,
+  });
+  vm.runInContext(section('const INPUT_FILE_FORMAT=', 'function applyGenerationInputs(') +
+    section('async function importGenerationInputs(', 'function changeState('), ctx);
+  const inputs = caption => ({ size: 200, text: async () => JSON.stringify({
+    format: 'acemusic-generation-inputs', version: 1, runtime: { model: 'flash' },
+    options: { caption, lyrics: '', abc: false, music: true, streaming: true, seed: 1 },
+  }) });
+  const drag = (types, files = []) => ({
+    dataTransfer: { types, files, dropEffect: 'none' }, defaultPrevented: false,
+    preventDefault() { this.defaultPrevented = true; },
+  });
+
+  const over = drag(['Files']);
+  listeners.dragover(over);
+  assert.equal(over.defaultPrevented, true);
+  assert.equal(over.dataTransfer.dropEffect, 'copy');
+  // A library song dragged by its cover can carry the image as a file.
+  const song = drag(['application/x-ace-song', 'text/uri-list', 'Files'], [inputs('Cover')]);
+  listeners.dragover(song);
+  listeners.drop(song);
+  assert.equal(song.defaultPrevented, false);
+
+  const drop = drag(['Files'], [inputs('Dropped')]);
+  listeners.drop(drop);
+  await nextTurn();
+  assert.equal(drop.defaultPrevented, true);
+  assert.deepEqual(applied, ['Dropped']);
+  assert.equal(ctx.reference, null);
+  assert.equal(notices.at(-1), 'inputs.imported');
+
+  // A drop target that takes files of its own claims the drop first.
+  const claimed = drag(['Files'], [inputs('Claimed')]);
+  claimed.preventDefault();
+  listeners.drop(claimed);
+  // A folder arrives as a file that cannot be read.
+  const folder = { size: 0, text: async () => { throw new Error('NotFoundError'); } };
+  listeners.drop(drag(['Files'], [folder]));
+  await nextTurn();
+  assert.deepEqual(applied, ['Dropped']);
+  assert.equal(notices.at(-1), 'inputs.invalid');
+
+  const input = { files: [inputs('Chosen')], value: 'inputs.json' };
+  ctx.$('inputs-file').onchange({ target: input });
+  await nextTurn();
+  assert.equal(input.value, '');
+  assert.deepEqual(applied, ['Dropped', 'Chosen']);
+});
+
 test('a saved preview can be reused without changing the original session', () => {
   const ctx = vm.createContext({});
   vm.runInContext(section('function planOnly(', 'function modelScore(') +
