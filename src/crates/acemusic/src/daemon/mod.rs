@@ -193,6 +193,7 @@ impl App {
         if self.restart.load(Ordering::Acquire) {
             info["readiness"] = json!("warming");
         }
+        info["ready"] = json!(info["readiness"] == "ready");
         // Model capacity belongs to the internal executor contract, not the public HTTP schema.
         if let Some(fields) = info.as_object_mut() {
             fields.remove("max_batch");

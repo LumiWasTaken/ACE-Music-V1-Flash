@@ -129,7 +129,9 @@ class AceMusicFlashAudioDecoder:
         spectrum = torch.complex(stereo[:, 0], stereo[:, 1]).transpose(1, 2)
         spectrum = F.pad(spectrum, (0, 0, 0, 1))  # the head omits the Nyquist bin
         if getattr(self, "cpu_istft", False):
-            cpu_win = getattr(self, "cpu_window", None) or self.window.cpu()
+            cpu_win = getattr(self, "cpu_window", None)
+            if cpu_win is None:
+                cpu_win = self.window.cpu()
             waveforms = istft_center_true(
                 spectrum.cpu(), 4096, 480, 4096, cpu_win, len(latent) * self.samples_per_latent
             ).to(self.device)

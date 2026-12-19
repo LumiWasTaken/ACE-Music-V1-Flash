@@ -27,3 +27,25 @@ class DecoderTileTest(unittest.TestCase):
                         hook.remove()
                     self.assertLessEqual(max(sizes), 32 + 6)
                     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+    def test_cpu_istft_with_tensor_window(self):
+        import torch
+
+        from acemusic.backend.pytorch.audio_decoder import AceMusicFlashAudioDecoder
+
+        dec = AceMusicFlashAudioDecoder.__new__(AceMusicFlashAudioDecoder)
+        dec.device = torch.device("cpu")
+        dec.half = False
+        dec.chunk = 4
+        dec.samples_per_latent = 1920
+        dec.window = torch.hann_window(4096)
+        dec.cpu_istft = True
+        dec.model = lambda x: (torch.zeros(1, 2, 16, 2048), torch.zeros(1, 2, 16, 2048))
+        dec.forward = dec.model
+
+        latent = torch.zeros(4, 128)
+        for cpu_window in (torch.hann_window(4096), None):
+            with self.subTest(cpu_window_is_none=cpu_window is None):
+                dec.cpu_window = cpu_window
+                out = dec._decode_chunk(latent)
+                self.assertEqual(tuple(out.shape), (4 * 1920, 2))
