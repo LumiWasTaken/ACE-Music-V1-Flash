@@ -204,6 +204,10 @@ def rocm_architecture():
     return AMD_ARCHITECTURE if amd_backbone_available() else NATIVE_ARCHITECTURE
 
 
+# How often a job's thread checks that vLLM's engine is alive while it waits on the engine.
+ENGINE_CHECK_SECONDS = 1.0
+
+
 class AceMusicFlashLoopLM(LMStages):
     """Use the release's shared plan → ABC → music-token session protocol with a native vLLM engine.
 
@@ -380,13 +384,33 @@ class AceMusicFlashLoopLM(LMStages):
         self.loop_thread = Thread(target=self.loop.run_forever, name="vllm-loop", daemon=True)
         self.loop_thread.start()
 
+    @property
+    def dead(self):
+        """Whether vLLM's engine process has stopped; every later request would fail as well."""
+        return self.loop is not None and bool(getattr(self.engine, "errored", False))
+
     def call(self, awaitable):
-        """Await on the engine's loop from a job's thread and return the result."""
+        """Await on the engine's loop from a job's thread and return the result.
+
+        When the engine process dies, vLLM fails the requests that wait for tokens but not its
+        utility calls such as pause_generation and resume_generation: those wait for a reply
+        that never comes, and the song, or the warm-up, then never ends (issue #187). The wait
+        is therefore taken in short steps and given up once the engine is dead. A slow call on
+        a live engine, such as the first step while kernels compile, still waits as long as it
+        needs.
+        """
 
         async def wait():
             return await awaitable
 
-        return asyncio.run_coroutine_threadsafe(wait(), self.loop).result()
+        future = asyncio.run_coroutine_threadsafe(wait(), self.loop)
+        while True:
+            try:
+                return future.result(timeout=ENGINE_CHECK_SECONDS)
+            except TimeoutError:
+                if self.dead:
+                    future.cancel()
+                    raise RuntimeError("The language model engine stopped; see lm.log for its error") from None
 
     def hold(self):
         """Between the coordinator's "pause" and "resume" messages, freeze the engine's requests.

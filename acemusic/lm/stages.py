@@ -914,6 +914,8 @@ def serve(load, checkpoint: Path, *, backend: str, apc: bool = False):
                     traceback.print_exc()
                     emit("error", message=str(error))
                 emit("group_end")
+                if getattr(model, "dead", False) is True:
+                    break
                 continue
             try:
                 # The target and speculative drafter share one inference operation.
@@ -923,5 +925,17 @@ def serve(load, checkpoint: Path, *, backend: str, apc: bool = False):
             except Exception as error:
                 traceback.print_exc()
                 emit("error", message=str(error))
+            if getattr(model, "dead", False) is True:
+                break
     finally:
-        model.close()
+        try:
+            model.close()
+        finally:
+            if getattr(model, "dead", False) is True:
+                # The engine's process has died, so every later job would fail too. The worker
+                # ends after reporting the error: its parent sees the stream close and starts a
+                # new worker for the next song instead of sending it to this one. os._exit, as
+                # threads the dead engine left behind could keep an ordinary exit waiting.
+                log.error("the language model engine stopped; the worker exits")
+                output.flush()
+                os._exit(1)
