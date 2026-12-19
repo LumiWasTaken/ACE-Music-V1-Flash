@@ -137,9 +137,25 @@ def write_pcm_range(audio, destination, start, end, gain=None):
         raise
 
 
-def write_wav(audio, destination):
+def raw_gain(audio, ceiling=0.98):
+    """Linear headroom scale that fits repaired samples into [-ceiling, ceiling] without soft-clipping."""
+    if not len(audio):
+        return 1.0
+    peak = 0.0
+    for start in range(0, len(audio), BLOCK):
+        samples = _listening_samples(audio, start, min(start + BLOCK, len(audio)))
+        peak = max(peak, float(np.max(np.abs(samples))))
+    return float(ceiling / peak) if peak > ceiling else 1.0
+
+
+def _raw_range(audio, start, end, gain):
+    return _listening_samples(audio, start, end) * np.float32(gain)
+
+
+def write_wav(audio, destination, *, raw=False):
     """Publish a complete 24-bit listening WAV atomically and return its applied gain."""
-    gain = track_gain(audio)
+    gain = raw_gain(audio) if raw else track_gain(audio)
+    render_chunk = _raw_range if raw else processed_range
     destination = Path(destination)
     with NamedTemporaryFile(dir=destination.parent, delete=False) as temporary:
         path = Path(temporary.name)
@@ -147,7 +163,7 @@ def write_wav(audio, destination):
         with wave.open(str(path), "wb") as output:
             output.setparams((2, 3, RATE, 0, "NONE", "not compressed"))
             for start in range(0, len(audio), BLOCK):
-                chunk = processed_range(audio, start, min(start + BLOCK, len(audio)), gain)
+                chunk = render_chunk(audio, start, min(start + BLOCK, len(audio)), gain)
                 ints = np.rint(chunk * 8388608).clip(-8388608, 8388607).astype("<i4")
                 output.writeframesraw(ints.view(np.uint8).reshape(-1, 4)[:, :3].tobytes())
         path.replace(destination)
@@ -156,15 +172,16 @@ def write_wav(audio, destination):
     return gain
 
 
-def write_audio(audio, destination, kind):
+def write_audio(audio, destination, kind, *, raw=False):
     """Write the listening master in one of FORMATS and return its applied gain."""
     settings = FORMATS[kind][1]
     if settings is None:
-        return write_wav(audio, destination)
-    gain = track_gain(audio)
+        return write_wav(audio, destination, raw=raw)
+    gain = raw_gain(audio) if raw else track_gain(audio)
+    render_chunk = _raw_range if raw else processed_range
     with soundfile.SoundFile(str(destination), "w", samplerate=RATE, channels=2, **settings) as output:
         for start in range(0, len(audio), BLOCK):
-            output.write(processed_range(audio, start, min(start + BLOCK, len(audio)), gain))
+            output.write(render_chunk(audio, start, min(start + BLOCK, len(audio)), gain))
     return gain
 
 

@@ -129,11 +129,10 @@ def measure_static_quality(
     zr_i = zr[256:597]
     icc_hi = float(np.sum(np.real(zl_i * np.conj(zr_i))) / (np.sum(np.abs(zl_i) * np.abs(zr_i)) + 1e-24))
 
-    s_floor = float(np.clip((-62.0 - floor25_db) / 18.0, -0.5, 1.0))
-    s_pocket = float(np.clip((pocket_db - 10.0) / 20.0, 0.0, 1.0))
-    s_icc = float(np.clip((icc_hi - 0.15) / 0.65, -0.5, 1.0))
-    s_flat_pen = float(np.clip((flatness_p80 - 0.58) / 0.22, 0.0, 1.0))
-    quality = float(0.38 * s_floor + 0.25 * s_pocket + 0.17 * s_icc + 0.20 * (1.0 - s_flat_pen) - 0.25 * s_flat_pen)
+    s_clarity = float(np.clip(1.0 - (flatness_p80 - 0.52) / 0.25, 0.0, 1.0))
+    s_balance = float(np.clip(1.0 - (hi_ratio - 0.35) / 0.25, 0.0, 1.0))
+    s_phase = float(np.clip((icc_hi + 0.25) / 0.30, 0.0, 1.0))
+    quality = float(np.clip(0.55 * s_clarity + 0.25 * s_balance + 0.20 * s_phase, 0.0, 1.0))
 
     passed = True
     reason: str | None = None

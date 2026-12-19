@@ -78,3 +78,23 @@ class ListeningOutput(unittest.TestCase):
     def test_healthy_samples_do_not_need_a_copy(self):
         audio = np.array([[1.5, -2.5], [-0.75, 0.125]], dtype="<f4")
         self.assertTrue(np.shares_memory(audio, output._listening_samples(audio, 0, len(audio))))
+
+    def test_raw_export_skips_soft_clip_and_preserves_linear_ratios(self):
+        rate = output.RATE
+        t = np.arange(rate, dtype=np.float32) / rate
+        # Peak at 0.90 sits well above the -2 dBFS (~0.794) soft_clip knee, so raw=True must stay strictly linear.
+        wave = 0.90 * np.sin(2 * np.pi * 440 * t)
+        audio = np.column_stack((wave, 0.45 * wave)).astype("<f4")
+        with TemporaryDirectory() as folder:
+            for kind in ("flac", "wav"):
+                path = Path(folder) / f"linear.{kind}"
+                self.assertEqual(output.write_audio(audio, path, kind, raw=True), 1.0)
+                result, _ = soundfile.read(path)
+                np.testing.assert_allclose(result, audio, atol=2e-6)
+
+            hot = (audio * 2.0).astype("<f4")  # peak 1.80 -> scaled linearly to 0.98
+            hot_path = Path(folder) / "hot.flac"
+            gain = output.write_audio(hot, hot_path, "flac", raw=True)
+            self.assertAlmostEqual(gain, 0.98 / 1.80, places=5)
+            result_hot, _ = soundfile.read(hot_path)
+            np.testing.assert_allclose(result_hot, hot * gain, atol=2e-6)

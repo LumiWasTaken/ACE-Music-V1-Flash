@@ -836,7 +836,7 @@ class Executor:
         )
         if op == "export":
             path = directory / data["file"]
-            write_audio(audio, path, data["format"])
+            write_audio(audio, path, data["format"], raw=bool(data.get("raw")))
             return {"file": path.name}
         if op == "pcm":
             gain = self._playback_gain(recording, audio) if data["track"] and len(audio) else None

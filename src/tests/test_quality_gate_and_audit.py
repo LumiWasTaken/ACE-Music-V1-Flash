@@ -43,6 +43,13 @@ class QualityGateAndAuditTests(unittest.TestCase):
         self.assertFalse(res_noisy["passed"])
         self.assertIn("static", str(res_noisy["reason"]))
 
+        # Sustained dense bright wide-stereo harmonics are not penalized vs sparse mono
+        dense_l = sum(np.sin(2 * np.pi * f * t) for f in (110.0, 220.0, 440.0, 1760.0, 3520.0, 7040.0)) * 0.1
+        dense_r = sum(np.sin(2 * np.pi * f * t + 0.8) for f in (110.0, 220.0, 440.0, 1760.0, 3520.0, 7040.0)) * 0.1
+        res_dense = measure_static_quality(np.stack([dense_l, dense_r], axis=-1).astype(np.float32), static_gate=0.70)
+        self.assertTrue(res_dense["passed"])
+        self.assertGreaterEqual(res_dense["quality"], 0.90)
+
     def test_pipeline_whole_song_auto_retries_when_static_gate_fails(self):
         sr = 48000
         frames = 100  # 4.0 s
