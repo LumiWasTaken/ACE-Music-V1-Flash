@@ -1,3 +1,4 @@
+# Notice of Modification: Modified from upstream ACE-Music/ACE-Music-V1-Flash for ACE-Music-Studio (2026).
 """When vLLM's engine process dies, a waiting job ends with an error instead of waiting for
 ever, and the language model worker exits so that its parent starts a new one (issue #187).
 A fake engine stands in for vLLM, so no GPU or model is needed."""
@@ -58,6 +59,20 @@ class EngineDeadTest(unittest.TestCase):
     def test_a_slow_call_on_a_live_engine_still_waits_for_its_answer(self):
         self.assertEqual(self.model.call(self.engine.slow(0.2)), "done")
         self.assertFalse(self.model.dead)
+
+    def test_startup_call_before_engine_attribute_exists_does_not_crash(self):
+        model = object.__new__(AceMusicFlashLoopLM)
+        model._draft_checkpoint = Mock()
+        model.start_loop()
+        self.addCleanup(lambda: model.loop.call_soon_threadsafe(model.loop.stop))
+
+        async def slow_start():
+            await asyncio.sleep(0.08)
+            return self.engine
+
+        model.engine = model.call(slow_start())
+        self.assertIs(model.engine, self.engine)
+        self.assertFalse(model.dead)
 
     def test_a_call_made_while_the_engine_is_still_starting_waits_for_it(self):
         # The engine is created through call() itself and takes longer than one check.

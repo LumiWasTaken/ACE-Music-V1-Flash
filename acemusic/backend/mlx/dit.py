@@ -1,3 +1,4 @@
+# Notice of Modification: Modified from upstream ACE-Music/ACE-Music-V1-Flash for ACE-Music-Studio (2026).
 """Native MLX inference for the streaming DiT (music tokens to audio latents).
 
 The caption and lyrics encoders use the selected MLX model precision.
@@ -331,7 +332,10 @@ class AceMusicFlashDiT:
             if hits[name]:
                 cache.move_to_end(text)
             else:
-                ids = self.tokenizer(text, truncation=True, max_length=limit)["input_ids"]
+                if os.environ.get("ACEMUSIC_UNLIMITED_TEXT") == "1":
+                    ids = self.tokenizer(text, truncation=False)["input_ids"]
+                else:
+                    ids = self.tokenizer(text, truncation=True, max_length=limit)["input_ids"]
                 if self.on_demand_encoders:
                     value = self._encode_on_demand(prefix, ids)
                 else:

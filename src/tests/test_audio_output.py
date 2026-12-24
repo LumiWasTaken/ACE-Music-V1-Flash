@@ -1,3 +1,4 @@
+# Notice of Modification: Modified from upstream ACE-Music/ACE-Music-V1-Flash for ACE-Music-Studio (2026).
 """A bad decoder burst must not set the listening level for the entire recording."""
 
 from pathlib import Path
@@ -85,6 +86,31 @@ class ListeningOutput(unittest.TestCase):
         audio = np.array([[1.5, -2.5], [-0.75, 0.125]], dtype="<f4")
         self.assertTrue(np.shares_memory(audio, output._listening_samples(audio, 0, len(audio))))
 
+    def test_raw_export_skips_soft_clip_and_preserves_linear_ratios(self):
+        rate = output.RATE
+        t = np.arange(rate, dtype=np.float32) / rate
+        # Peak at 0.90 sits well above the -2 dBFS (~0.794) soft_clip knee, so raw=True must stay strictly linear.
+        wave = 0.90 * np.sin(2 * np.pi * 440 * t)
+        audio = np.column_stack((wave, 0.45 * wave)).astype("<f4")
+        with TemporaryDirectory() as folder:
+            for kind in ("flac", "wav"):
+                path = Path(folder) / f"linear.{kind}"
+                self.assertEqual(output.write_audio(audio, path, kind, raw=True), 1.0)
+                result, _ = soundfile.read(path)
+                np.testing.assert_allclose(result, audio, atol=2e-6)
+
+            hot = (audio * 2.0).astype("<f4")  # peak 1.80 -> scaled linearly to 0.98
+            hot_path = Path(folder) / "hot.flac"
+            gain = output.write_audio(hot, hot_path, "flac", raw=True)
+            self.assertAlmostEqual(gain, 0.98 / 1.80, places=5)
+            result_hot, _ = soundfile.read(hot_path)
+            np.testing.assert_allclose(result_hot, hot * gain, atol=2e-6)
+
+            stem_path = Path(folder) / "stem.wav"
+            self.assertEqual(output.write_audio(audio, stem_path, "wav", 0.5, raw=True), 0.5)
+            stem_out, _ = soundfile.read(stem_path)
+            np.testing.assert_allclose(stem_out, audio * 0.5, atol=2e-6)
+
 
 class ExportFormatTest(unittest.TestCase):
     def tone(self, seconds=2.0):
@@ -124,7 +150,11 @@ class ExportFormatTest(unittest.TestCase):
             path = Path(folder) / "song.m4a"
             gain = output.write_audio(audio, path, "m4a")
             self.assertEqual(path.read_bytes()[4:8], b"ftyp")
-            self.assertEqual(sorted(p.name for p in Path(folder).iterdir()), ["song.m4a"])
+            raw_path = Path(folder) / "song_raw.m4a"
+            raw_gain = output.write_audio(audio, raw_path, "m4a", raw=True)
+            self.assertEqual(raw_path.read_bytes()[4:8], b"ftyp")
+            self.assertEqual(raw_gain, 1.0)
+            self.assertEqual(sorted(p.name for p in Path(folder).iterdir()), ["song.m4a", "song_raw.m4a"])
         self.assertAlmostEqual(gain, output.track_gain(audio))
 
     def test_afconvert_is_the_macos_fallback_and_missing_aac_says_why(self):

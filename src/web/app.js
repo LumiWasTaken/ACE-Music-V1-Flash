@@ -1,3 +1,4 @@
+// Notice of Modification: Modified from upstream ACE-Music/ACE-Music-V1-Flash for ACE-Music-Studio (2026).
 import {renderTimeline} from "/stage-timeline.js";
 import {AudioPlayer, clock, playbackContext, startsPlayback} from "/player.js";
 import {TakeAudition} from "/compare.js";
@@ -2774,8 +2775,8 @@ function showModelReadiness(info) {
   $("model-controls").hidden=!info.can_initialize;
   if(info.sampling_defaults && !samplingDefaults) { samplingDefaults=info.sampling_defaults; fillSampling(samplingDefaults); }
   const guidance=document.querySelector('input[name="cfg_scale"]');
-  guidance.disabled=info.audio_backend==="pytorch";
-  guidance.closest("label").hidden=guidance.disabled;
+  guidance.disabled=false;
+  guidance.closest("label").hidden=false;
   document.querySelectorAll(".hissyfilter").forEach((row)=>{
     row.hidden=!info.hissyfilter;
     row.querySelector("input").disabled=row.hidden;

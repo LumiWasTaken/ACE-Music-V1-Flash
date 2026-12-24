@@ -1,3 +1,4 @@
+# Notice of Modification: Modified from upstream ACE-Music/ACE-Music-V1-Flash for ACE-Music-Studio (2026).
 """Run the PyTorch DiT and spectral decoder for the music session coordinator."""
 
 import argparse
@@ -94,9 +95,15 @@ def take_turns(dit, decoder, device):
                     gpu_api(device.type).empty_cache()
 
         @classmethod
-        def decode(cls, latent, *, start_sample=0):
+        def decode(cls, latent, *, start_sample=0, enable_refiner=None):
             pieces = list(cls.iter_pcm(latent, start_sample=start_sample))
-            return torch.cat(pieces) if pieces else torch.empty((0, 2))
+            audio = torch.cat(pieces) if pieces else torch.empty((0, 2))
+            if getattr(decoder, "refiner", None) is not None and enable_refiner is not False and len(audio) >= 4096:
+                refined = decoder.refiner.refine_waveform(
+                    audio.T.contiguous().to(device), chunk_stft_frames=512, use_cpu_pocketfft=decoder.cpu_istft
+                )
+                return refined.T.contiguous().float().cpu()
+            return audio
 
     return Dit, Decoder
 
@@ -180,9 +187,10 @@ def return_cache(dit, decoder, device):
             yield from decoder.iter_pcm(latent, start_sample=start_sample)
             release("decode")
 
-        def decode(self, latent, *, start_sample=0):
-            pieces = list(self.iter_pcm(latent, start_sample=start_sample))
-            return torch.cat(pieces) if pieces else decoder.window.new_empty((0, 2))
+        def decode(self, latent, *, start_sample=0, enable_refiner=None):
+            audio = decoder.decode(latent, start_sample=start_sample, enable_refiner=enable_refiner)
+            release("decode")
+            return audio
 
     return Dit(), Decoder()
 

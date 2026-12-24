@@ -3,7 +3,7 @@
   "path": "/api/sessions",
   "status": 400,
   "body": {
-   "error": "caption is required and combined text must fit 4096 characters"
+   "error": "caption is required"
   }
  },
  {

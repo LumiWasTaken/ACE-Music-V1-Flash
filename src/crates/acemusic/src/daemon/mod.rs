@@ -1,3 +1,4 @@
+// Notice of Modification: Modified from upstream ACE-Music/ACE-Music-V1-Flash for ACE-Music-Studio (2026).
 //! The service core: admission, the queue and task control.
 //! Model parameter validation and Session's computation operations stay in Python.
 mod api;
@@ -206,6 +207,7 @@ impl App {
         if self.restart.load(Ordering::Acquire) {
             info["readiness"] = json!("warming");
         }
+        info["ready"] = json!(info["readiness"] == "ready");
         // Model capacity belongs to the internal executor contract, not the public HTTP schema.
         if let Some(fields) = info.as_object_mut() {
             fields.remove("max_batch");

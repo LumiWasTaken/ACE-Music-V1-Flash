@@ -1,3 +1,4 @@
+# Notice of Modification: Modified from upstream ACE-Music/ACE-Music-V1-Flash for ACE-Music-Studio (2026).
 """Persistent looped-language-model vLLM worker for Linux GPUs, with optional DSpark verification."""
 
 import argparse
@@ -59,6 +60,10 @@ def _musa_environment():
 
 _prefer_wheel_rocm()
 _musa_environment()
+
+# Disable third-party background telemetry by default (upstream PR #44).
+for _telemetry_var in ("VLLM_NO_USAGE_STATS", "DO_NOT_TRACK", "HF_HUB_DISABLE_TELEMETRY"):
+    os.environ.setdefault(_telemetry_var, "1")
 
 # These import torch, so they come after the library path is set above.
 from ...lm.loop_config import DraftCheckpoint, loop_depth  # noqa: E402
@@ -405,7 +410,8 @@ class AceMusicFlashLoopLM(LMStages):
     @property
     def dead(self):
         """Whether vLLM's engine process has stopped; every later request would fail as well."""
-        return self.loop is not None and bool(getattr(self.engine, "errored", False))
+        eng = getattr(self, "engine", None)
+        return self.loop is not None and eng is not None and bool(getattr(eng, "errored", False))
 
     def call(self, awaitable):
         """Await on the engine's loop from a job's thread and return the result.

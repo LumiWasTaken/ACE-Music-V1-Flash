@@ -1,3 +1,4 @@
+# Notice of Modification: Modified from upstream ACE-Music/ACE-Music-V1-Flash for ACE-Music-Studio (2026).
 """Bit-exactness tests for FlowText2Music ODE hoisting and zero-sync packing/extraction."""
 
 import importlib.util
@@ -66,8 +67,7 @@ def _reference_forward(model, value, source, chunk_mask, music_tokens, time, pro
     audio_out = extract_audio_segments_flat(
         hidden, prompt_lens, lyric_lens, audio_lens, num_pt_tokens=1, num_vocal_tokens=1
     )
-    depatched = F.linear(audio_out, model.proj_out.weight[:, :, 0].T, model.proj_out.bias)
-    return model.flow_head(depatched)
+    return model._project_velocity_fp32(audio_out)
 
 
 class DitFastpathBitExactTest(unittest.TestCase):

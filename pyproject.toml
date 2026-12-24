@@ -71,6 +71,17 @@ step15-rocm = ["diffusers==0.43.0"]
 encoder-quant = [
     "bitsandbytes>=0.50",
 ]
+# Studio extensions: SpecEncoder-4096, SpecRefiner-4096, SemanticTokenizer-25Hz, Gradio UI, and optional 48 kHz RVC v2 stem remixing.
+studio = [
+    "torch>=2.14",
+    "torchaudio>=2.4",
+    "huggingface-hub>=0.26",
+    "librosa>=0.10",
+    "pyloudnorm>=0.1",
+    "faiss-cpu>=1.8",
+    "torchfcpe>=0.0.4",
+    "gradio>=5.0",
+]
 # The language model in vLLM, sharing one environment with the audio models.
 # Linux: the official CUDA wheel from PyPI. ROCm needs its own vLLM build
 # (see acemusic/backend/README.md).

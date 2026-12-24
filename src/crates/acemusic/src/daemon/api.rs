@@ -1,3 +1,4 @@
+// Notice of Modification: Modified from upstream ACE-Music/ACE-Music-V1-Flash for ACE-Music-Studio (2026).
 //! HTTP compatibility adapter. Blocking storage/model work never blocks Tokio's IO threads.
 use super::{
     App, new_id, saved_settings, valid_id,
@@ -939,9 +940,10 @@ fn session_route(
                 bail!("This version has no audio yet");
             }
             let filename = format!("export-{}.{}", new_id(), format);
+            let raw = matches!(query.get("raw").map(String::as_str), Some("1" | "true"));
             app.engine().call(
                 "export",
-                json!({"id":id,"samples":job.samples,"format":format,"file":filename}),
+                json!({"id":id,"samples":job.samples,"format":format,"file":filename,"raw":raw}),
             )?;
             let mut reply = Reply::file(directory.join(filename), export_media(format), true);
             let title = job.song["title"].as_str().unwrap_or(&id[..8]);

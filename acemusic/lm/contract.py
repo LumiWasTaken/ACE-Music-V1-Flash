@@ -1,8 +1,10 @@
+# Notice of Modification: Modified from upstream ACE-Music/ACE-Music-V1-Flash for ACE-Music-Studio (2026).
 """Byte-stable prompt format and music-token handoff of the language model."""
 
 from __future__ import annotations
 
 import math
+import os
 import re
 from typing import Any, Protocol
 
@@ -68,11 +70,20 @@ def prepare_user_prompt(caption: str, lyrics: str, *, strict: bool = False) -> s
     normalized_lyrics = lyrics.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     normalized_lyrics = "\n".join(line.strip() for line in normalized_lyrics.splitlines())
     if is_instrumental_lyric(normalized_lyrics):
+        if os.environ.get("ACEMUSIC_APPEND_SECTIONS") == "1":
+            headers = [
+                ln
+                for ln in normalized_lyrics.splitlines()
+                if ln and ln.casefold() != "[instrumental]" and not re.fullmatch(r"\[\s*\*\s*\]", ln)
+            ]
+            if headers and "sections:" not in caption.casefold():
+                caption = f"{caption.rstrip('. ')}. Sections: {' -> '.join(headers)}"
         normalized_lyrics = "[Instrumental]"
     prompt = f"# Caption\n{caption}\n\n# Lyric\n{normalized_lyrics}\n"
-    # The prompt is cut at 4096 characters; strict callers refuse to lose lyrics that way.
     if strict and len(prompt) > 4096:
         raise ValueError("The description and lyrics must fit 4096 characters with their headings")
+    if os.environ.get("ACEMUSIC_UNLIMITED_TEXT") == "1":
+        return prompt
     return prompt[:4096]
 
 

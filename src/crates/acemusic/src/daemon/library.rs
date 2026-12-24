@@ -1,3 +1,4 @@
+// Notice of Modification: Modified from upstream ACE-Music/ACE-Music-V1-Flash for ACE-Music-Studio (2026).
 //! The library: song records, workspaces, playlists, uploads and saved prompts.
 //! Images and audio are computed by Python; Rust owns records and collection mutations.
 use super::{
@@ -637,11 +638,8 @@ impl App {
                     job.options[key] = json!(text(&data[key]).trim());
                 }
             }
-            if string(&job.options["caption"]).chars().count()
-                + string(&job.options["lyrics"]).chars().count()
-                > 4096
-            {
-                bail!("The description and lyrics must fit 4096 characters together");
+            if string(&job.options["caption"]).is_empty() {
+                bail!("caption is required");
             }
             // Describing a song saves it, so it also moves up in the history.
             job.updated = now();
